@@ -121,6 +121,20 @@ ASPECT_RATIOS = ('1:1', '3:2', '2:3', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9'
 # Input images in one request. The model reads PNG, JPEG, WebP, HEIC and HEIF;
 # not SVG.
 MAX_INPUT_IMAGES = 14
+# What the tool makes, besides a picture (measured 2026-12-10 at 2K):
+# transparent: a PNG with alpha. layers: one input image split into an opaque
+# background plate and a transparent PNG per subject, back to front (4 PNGs of
+# 4-12 MB, 66 s). svg: an SVG with live text and its raster layers inlined
+# (11 MB), then a PNG preview (64 s; the docs say it can take minutes).
+OUTPUTS = ('image', 'transparent', 'layers', 'svg')
+# The decomposition request, as Google's docs word it; the model's prompt
+# follows it with the subjects, bottom to top.
+DECOMPOSE = ('Decompose this image into separate raster layers in back-to-front order: '
+             'first return one opaque inpainted background plate with the foreground '
+             'subjects removed, then return each foreground subject as its own separate '
+             'image with a transparent background, preserving canvas alignment.')
+# The docs ask for at least 300 s for SVG layering.
+SVG_TIMEOUT_MS = 300_000
 
 # Telegram turns every photo into a JPEG and refuses one over 10 MB. A 4K PNG
 # from Gemini is 16–24 MB, so it is encoded here first (see as_telegram_photo).
@@ -212,8 +226,11 @@ def input_parts(file_list):
     return parts
 
 
-def image_config(aspect_ratio=None):
-    """The request's config: 2K, and the aspect ratio only when one is asked for."""
+def image_config(aspect_ratio=None, output='image'):
+    """The request's config: 2K, the aspect ratio only when one is asked for,
+    and what `output` needs."""
+    if output not in OUTPUTS:
+        raise ImageRequestError(f'output {output!r} is not one of {", ".join(OUTPUTS)}.')
     if aspect_ratio and aspect_ratio not in ASPECT_RATIOS:
         raise ImageRequestError(
             f'aspect_ratio {aspect_ratio!r} is not one of {", ".join(ASPECT_RATIOS)}; '
@@ -221,10 +238,18 @@ def image_config(aspect_ratio=None):
     image = {'image_size': IMAGE_SIZE}
     if aspect_ratio:
         image['aspect_ratio'] = aspect_ratio
-    return types.GenerateContentConfig(
-        response_modalities=['IMAGE', 'TEXT'],
-        image_config=types.ImageConfig(**image),
-    )
+    config = {'response_modalities': ['IMAGE', 'TEXT']}
+    png = types.ImageConfigImageOutputOptions(mime_type='image/png')
+    if output == 'transparent':
+        image.update(background=types.Background.TRANSPARENT, image_output_options=png)
+    elif output == 'layers':
+        # No background setting: TRANSPARENT would clear the background plate too.
+        image['image_output_options'] = png
+        config['thinking_config'] = types.ThinkingConfig(thinking_level=types.ThinkingLevel.HIGH)
+    elif output == 'svg':
+        image['task'] = types.ImageTask.SVG_LAYERING
+        config['http_options'] = types.HttpOptions(timeout=SVG_TIMEOUT_MS)
+    return types.GenerateContentConfig(image_config=types.ImageConfig(**image), **config)
 
 
 def _name(value):
@@ -278,35 +303,84 @@ def _extension(data):
     return 'webp' if data[8:12] == b'WEBP' else 'png'
 
 
-def image_files(pictures, caption_text):
+def _plural(n, word):
+    return f'{n} {word}' if n == 1 else f'{n} {word}s'
+
+
+def image_files(pictures, caption_text, output='image'):
     """(files for the chat, a note for the model) of the pictures of a response.
 
-    Every picture goes as a photo, in order; the caption rides on the first.
-    Encoding a big PNG is seconds of work: call this in a thread.
+    A picture goes as a photo; a PNG that carries transparency or layers, and
+    an SVG, as a document, since Telegram would flatten a photo to JPEG. The
+    caption rides on the first file. Encoding a big PNG is seconds of work:
+    call this in a thread.
     """
+    caption = _caption(caption_text)
+    if output == 'svg':
+        marked = [(mime == 'image/svg+xml' or _is_svg('', data), data) for mime, data in pictures]
+        svgs = [data for is_svg, data in marked if is_svg]
+        previews = [data for is_svg, data in marked if not is_svg]
+        files = []
+        if previews:
+            preview = as_telegram_photo(previews[0])
+            files.append(ImageFile('photo', preview, f'preview.{_extension(preview)}', caption))
+        if not svgs:
+            return files, ('The model returned no SVG this time, only its PNG preview, which '
+                           'will be sent to the chat as a photo with your reply. Tell the user.')
+        svg = svgs[0]
+        files.append(ImageFile('document', svg, 'image.svg', None if files else caption))
+        return files, (f'An SVG ({_plural(svg.count(b"<text"), "text element")}, '
+                       f'{_plural(svg.count(b"<image"), "raster layer")}) and its PNG preview '
+                       f'were generated. The preview will be sent as a photo and image.svg as a '
+                       f'file, with your reply.')
+
     files = []
     for i, (_, data) in enumerate(pictures, 1):
-        photo = as_telegram_photo(data)
-        stem = 'image' if len(pictures) == 1 else f'image-{i}'
-        files.append(ImageFile('photo', photo, f'{stem}.{_extension(photo)}',
-                               _caption(caption_text) if i == 1 else None))
-    if len(files) == 1:
+        first = caption if i == 1 else None
+        if output == 'image':
+            photo = as_telegram_photo(data)
+            stem = 'image' if len(pictures) == 1 else f'image-{i}'
+            files.append(ImageFile('photo', photo, f'{stem}.{_extension(photo)}', first))
+        else:
+            stem = f'layer-{i}' if output == 'layers' else (
+                'image' if len(pictures) == 1 else f'image-{i}')
+            files.append(ImageFile('document', data, f'{stem}.{_extension(data)}', first))
+    n = len(files)
+    if output == 'layers':
+        note = (f'{_plural(n, "layer")} generated, back to front: layer-1.png is the background '
+                f'plate, then one per subject. They will be sent to the chat as PNG files with '
+                f'your reply.')
+    elif output == 'transparent':
+        note = (f'{_plural(n, "transparent PNG")} generated. '
+                f'{"It" if n == 1 else "They"} will be sent to the chat as '
+                f'{"a file" if n == 1 else "files"} (a photo would lose the transparency) '
+                f'with your reply.')
+    elif n == 1:
         note = 'Image generated. It will be sent to the chat with your reply.'
     else:
-        note = f'{len(files)} images generated. They will be sent to the chat with your reply.'
+        note = f'{n} images generated. They will be sent to the chat with your reply.'
     return files, note
 
 
-async def make_image(prompt, file_list=None, aspect_ratio=None):
+async def make_image(prompt, file_list=None, aspect_ratio=None, output='image'):
     """(files, note): what Gemini draws for a prompt, ready for the chat.
 
     Raises ImageRequestError, before any paid call, for a request the model
     cannot take, and any other exception when the call fails.
     """
-    config = image_config(aspect_ratio)
-    parts = await asyncio.to_thread(input_parts, list(file_list or []))
+    file_list = list(file_list or [])
+    config = image_config(aspect_ratio, output)
+    request = prompt
+    if output == 'layers':
+        if len(file_list) != 1:
+            raise ImageRequestError('layers splits one image: pass exactly one in file_list.')
+        request = f'{DECOMPOSE} {prompt}'
+    if output == 'svg' and len(file_list) > 1:
+        raise ImageRequestError('svg draws from the prompt, or converts one image: pass at most '
+                                'one in file_list.')
+    parts = await asyncio.to_thread(input_parts, file_list)
     client, model = genai_client()
-    contents = [types.Content(role='user', parts=parts + [types.Part.from_text(text=prompt)])]
+    contents = [types.Content(role='user', parts=parts + [types.Part.from_text(text=request)])]
 
     # Off the event loop: the call takes 15-70 s, and on the loop it froze
     # every chat for that long (2026-09-10..16: the log went silent for
@@ -318,7 +392,7 @@ async def make_image(prompt, file_list=None, aspect_ratio=None):
         config=config,
     )
     pictures, text = read_response(response)
-    return await asyncio.to_thread(image_files, pictures, text or prompt)
+    return await asyncio.to_thread(image_files, pictures, text or prompt, output)
 
 
 def remember_inline_photo(chat_id, file_id):
@@ -329,7 +403,8 @@ def remember_inline_photo(chat_id, file_id):
         f.write("")
 
 
-async def generate_image(prompt, chat_id, message_id, file_list=None, aspect_ratio=None):
+async def generate_image(prompt, chat_id, message_id, file_list=None, aspect_ratio=None,
+                         output='image'):
     """Generate images with Gemini and send them to the Telegram chat at once.
 
     The operator's entry point. The model's generate_image tool (bot_tools)
@@ -337,7 +412,7 @@ async def generate_image(prompt, chat_id, message_id, file_list=None, aspect_rat
     """
     check_chat_id(chat_id)
     try:
-        files, _ = await make_image(prompt, file_list, aspect_ratio)
+        files, _ = await make_image(prompt, file_list, aspect_ratio, output)
         for item in files:
             # The message being answered may be gone by the time an image is
             # ready; losing the image over that is worse than losing the link.

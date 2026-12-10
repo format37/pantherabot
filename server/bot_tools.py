@@ -44,8 +44,9 @@ TELEGRAM_FILES_ROOT = (
 
 # What view_image reads from disk, and what it decodes: a small file can hold a
 # huge picture, and its pixels are unpacked in memory at up to four bytes each,
-# on a host with no swap.
-MAX_IMAGE_BYTES = 5 * 1024 * 1024
+# on a host with no swap. A 2K background plate from generate_image's layers is
+# a 12 MB PNG (2026-12-10); a reply to it brings it back to be viewed.
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_IMAGE_PIXELS = 25_000_000
 # What reaches the model of an image. The CLI scales a tool result's image to
 # 2000 px a side and re-encodes it (measured, CLI of SDK 0.2.159); the model
@@ -380,6 +381,20 @@ def build_tools(chat_id, message_id, outbox):
                     'description': 'Only when the user asks for a shape. Omitted, the model '
                                    'picks one from the prompt, and an edit keeps the input\'s.',
                 },
+                'output': {
+                    'type': 'string', 'enum': list(tools_cli.OUTPUTS),
+                    'description': (
+                        'image (default): a picture, sent as a photo. '
+                        'transparent: a PNG with a transparent background, drawn from the '
+                        'prompt or cut out of an input photo ("extract the X"), sent as a file. '
+                        'layers: split exactly one input image into a background plate and '
+                        'one transparent PNG per subject; name the subjects in the prompt, '
+                        'bottom to top. '
+                        'svg: an editable layered SVG with live text, from the prompt or '
+                        'converted from one input image, sent as a file with a PNG preview. '
+                        'layers and svg cost several images and take a minute or more: only '
+                        'when the user asks for them.'),
+                },
             },
             'required': ['prompt'],
         },
@@ -394,7 +409,8 @@ def build_tools(chat_id, message_id, outbox):
             return outbox_full(tools_cli.TELEGRAM_PHOTO_MAX_BYTES)
         try:
             items, note = await tools_cli.make_image(
-                args['prompt'], files, args.get('aspect_ratio') or None)
+                args['prompt'], files, args.get('aspect_ratio') or None,
+                args.get('output') or 'image')
         except tools_cli.ImageRequestError as e:
             return _error(str(e))
         except Exception as e:

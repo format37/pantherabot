@@ -7,7 +7,7 @@ import asyncio
 
 import pytest
 
-from conftest import ALICE, FakeGemini, gemini_response
+from conftest import ALICE, FakeGemini, gemini_response, message
 
 PNG = b'\x89PNG\r\n\x1a\n one'
 PNG2 = b'\x89PNG\r\n\x1a\n two'
@@ -137,3 +137,104 @@ def test_a_png_too_big_for_a_photo_is_sent_as_a_jpeg(env, monkeypatch):
     _, _, outbox = draw(env, {'prompt': 'static'})
     assert outbox[0].filename == 'image.jpg' and outbox[0].data[:3] == b'\xff\xd8\xff'
     assert len(outbox[0].data) <= env.tools_cli.TELEGRAM_PHOTO_MAX_BYTES
+
+
+SVG = b'<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><image href="x"/><text>A</text><text>B</text></svg>'
+
+
+def test_each_output_asks_the_api_for_what_it_needs(env, monkeypatch):
+    from google.genai import types
+    gemini = FakeGemini(*(gemini_response(PNG) for _ in range(4))).install(env, monkeypatch)
+    put(env, 'scene.jpg')
+    draw(env, {'prompt': 'a cat'})
+    draw(env, {'prompt': 'a glass vase', 'output': 'transparent'})
+    draw(env, {'prompt': 'The subjects, bottom to top: the bicycle, the cat.',
+               'file_list': ['scene.jpg'], 'output': 'layers'})
+    draw(env, {'prompt': "A poster. Headline: 'HELLO'.", 'output': 'svg', 'aspect_ratio': '3:4'})
+    image, transparent, layers, svg = gemini.requests
+
+    for request in gemini.requests:
+        assert image_config(request).image_size == '2K'
+    assert image_config(image).background is None and image_config(image).image_output_options is None
+    assert image.config.thinking_config is None and image.config.http_options is None
+
+    assert image_config(transparent).background == types.Background.TRANSPARENT
+    assert image_config(transparent).image_output_options.mime_type == 'image/png'
+    assert image_config(transparent).task is None
+
+    assert image_config(layers).background is None
+    assert image_config(layers).image_output_options.mime_type == 'image/png'
+    assert layers.config.thinking_config.thinking_level == types.ThinkingLevel.HIGH
+    text = layers.contents[0].parts[-1].text
+    assert text.startswith('Decompose this image into separate raster layers in back-to-front order')
+    assert text.endswith('The subjects, bottom to top: the bicycle, the cat.')
+
+    assert image_config(svg).task == types.ImageTask.SVG_LAYERING
+    assert image_config(svg).aspect_ratio == '3:4'
+    assert image_config(svg).background is None
+    assert svg.config.http_options.timeout == env.tools_cli.SVG_TIMEOUT_MS >= 300_000
+
+
+def test_transparent_and_layers_are_png_documents(env, monkeypatch):
+    FakeGemini(gemini_response(PNG),
+               gemini_response(PNG, PNG2, ('image/png', PNG), empty_parts=1)).install(env, monkeypatch)
+    put(env, 'scene.jpg')
+
+    text, _, outbox = draw(env, {'prompt': 'a glass vase', 'output': 'transparent'})
+    assert [(o.kind, o.filename, o.data) for o in outbox] == [('document', 'image.png', PNG)]
+    assert outbox[0].caption == '||a glass vase||' and not outbox[0].cache_inline
+    assert 'as a file (a photo would lose the transparency)' in text
+
+    text, _, outbox = draw(env, {'prompt': 'bicycle, cat', 'file_list': ['scene.jpg'], 'output': 'layers'})
+    assert [(o.kind, o.filename, o.data) for o in outbox] == [
+        ('document', 'layer-1.png', PNG), ('document', 'layer-2.png', PNG2), ('document', 'layer-3.png', PNG)]
+    assert outbox[0].caption == '||bicycle, cat||' and outbox[1].caption is None
+    assert text.startswith('3 layers generated, back to front: layer-1.png is the background plate')
+
+
+def test_svg_sends_the_preview_as_a_photo_then_the_svg_as_a_document(env, monkeypatch):
+    FakeGemini(gemini_response(('image/svg+xml', SVG), ('image/png', PNG), empty_parts=2)).install(env, monkeypatch)
+    text, is_error, outbox = draw(env, {'prompt': 'a poster', 'output': 'svg'})
+    assert not is_error
+    assert [(o.kind, o.filename, o.data) for o in outbox] == [
+        ('photo', 'preview.png', PNG), ('document', 'image.svg', SVG)]
+    assert outbox[0].caption == '||a poster||' and outbox[1].caption is None
+    assert text.startswith('An SVG (2 text elements, 1 raster layer) and its PNG preview were generated.')
+
+
+def test_a_missing_svg_part_still_sends_the_preview(env, monkeypatch):
+    FakeGemini(gemini_response(('image/png', PNG))).install(env, monkeypatch)
+    text, is_error, outbox = draw(env, {'prompt': 'a poster', 'output': 'svg'})
+    assert not is_error
+    assert [(o.kind, o.filename) for o in outbox] == [('photo', 'preview.png')]
+    assert text.startswith('The model returned no SVG this time, only its PNG preview')
+
+
+@pytest.mark.parametrize('output, count, expected', [
+    ('layers', 0, 'layers splits one image: pass exactly one in file_list.'),
+    ('layers', 2, 'layers splits one image: pass exactly one in file_list.'),
+    ('svg', 2, 'svg draws from the prompt, or converts one image'),
+    ('sticker', 0, "output 'sticker' is not one of image, transparent, layers, svg."),
+])
+def test_layers_and_svg_take_one_image_at_most(env, monkeypatch, output, count, expected):
+    gemini = FakeGemini().install(env, monkeypatch)
+    files = [put(env, f'p{i}.jpg') for i in range(count)]
+    text, is_error, _ = draw(env, {'prompt': 'x', 'file_list': files, 'output': output})
+    assert is_error and expected in text
+    assert gemini.requests == []
+
+
+def test_layers_reach_the_chat_as_files_with_the_answer(env, client, monkeypatch):
+    FakeGemini(gemini_response(PNG, PNG2)).install(env, monkeypatch)
+    put(env, 'scene.jpg')
+
+    async def script(call):
+        tools = env.bot_tools.build_tools(call.chat_id, call.message_id, call.kwargs['outbox'])
+        await tools['generate_image'].handler(
+            {'prompt': 'the cat', 'file_list': ['scene.jpg'], 'output': 'layers'})
+        return 'here are the layers'
+
+    env.llm.script = script
+    client.post('/message', json=message(ALICE, 10, 'split it'))
+    assert [(e['kind'], e.get('name'), e.get('data')) for e in env.events] == [
+        ('document', 'layer-1.png', PNG), ('document', 'layer-2.png', PNG2), ('rich', None, None)]
