@@ -720,7 +720,8 @@ async def call_message(request: Request, authorization: str = Header(None)):
 *Tools*
 • Web search \(Perplexity\)
 • Wolfram Alpha for math & science
-• Image generation \(Gemini\)
+• Images \(Nano Banana 3\): draw, edit, combine up to 14 pictures; a transparent PNG, layers or an editable SVG on request
+• Reply to a picture I sent to change it; send an SVG as a file to edit its text
 • Image understanding & analysis
 • Python code execution
 • Math formula rendering
