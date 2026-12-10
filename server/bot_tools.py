@@ -257,10 +257,10 @@ def build_tools(chat_id, message_id, outbox):
         'run_command',
         'Run a shell command (bash) in the sandbox and return its output. Use it '
         'to execute Python or any other code. The sandbox has python3 with '
-        'pandas, numpy, matplotlib and pillow, a per-chat working directory, and '
-        'read-only access to files the user sent. It has NO network access and '
-        'cannot reach the bot\'s data or credentials. Files you write to the '
-        'working directory can be delivered with send_file.',
+        'pandas, numpy, matplotlib, pillow and resvg_py, a per-chat working '
+        'directory, and read-only access to files the user sent. It has NO '
+        'network access and cannot reach the bot\'s data or credentials. Files '
+        'you write to the working directory can be delivered with send_file.',
         {
             'type': 'object',
             'properties': {
@@ -320,9 +320,9 @@ def build_tools(chat_id, message_id, outbox):
     @tool(
         'send_file',
         'Send a file from the sandbox working directory to the chat — a plot, a '
-        'CSV, a rendered document. Images are sent as photos, everything else as '
-        'a document. The file reaches the chat with your reply, just before its '
-        'text.',
+        'CSV, a rendered document. Images are sent as photos, everything else '
+        '(an SVG too) as a document. The file reaches the chat with your reply, '
+        'just before its text.',
         {
             'type': 'object',
             'properties': {
@@ -348,7 +348,9 @@ def build_tools(chat_id, message_id, outbox):
         caption = (args.get('caption') or '')[:1000] or None
         mime, _ = mimetypes.guess_type(path)
         # Telegram refuses a photo over 10 MB; such an image goes as a document.
+        # So does an SVG: it is text to edit, and Telegram takes no SVG photo.
         as_photo = (bool(mime and mime.startswith('image/'))
+                    and mime != 'image/svg+xml'
                     and size <= tools_cli.TELEGRAM_PHOTO_MAX_BYTES)
         name = os.path.basename(path)
         try:

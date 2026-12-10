@@ -2,6 +2,13 @@ FROM python:3.13-slim
 
 RUN useradd -m appuser
 
+# Fonts for resvg, which turns SVG into PNG in the sandbox: DejaVu covers
+# Latin, Cyrillic and Georgian. resvg finds no generic family by itself, so the
+# call names them (TOOL_INSTRUCTIONS in panthera.py).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /server
 COPY requirements.txt /server
 RUN pip3 install -r requirements.txt --no-cache-dir

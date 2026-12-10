@@ -238,3 +238,14 @@ def test_layers_reach_the_chat_as_files_with_the_answer(env, client, monkeypatch
     client.post('/message', json=message(ALICE, 10, 'split it'))
     assert [(e['kind'], e.get('name'), e.get('data')) for e in env.events] == [
         ('document', 'layer-1.png', PNG), ('document', 'layer-2.png', PNG2), ('rich', None, None)]
+
+
+def test_send_file_sends_an_svg_as_a_document(env):
+    put(env, 'poster.svg', SVG)
+    put(env, 'poster.png', PNG)
+    outbox = []
+    tools = env.bot_tools.build_tools(ALICE, 1, outbox)
+    for name in ('poster.svg', 'poster.png'):
+        result = asyncio.run(tools['send_file'].handler({'path': name}))
+        assert not result.get('is_error'), result
+    assert [(o.kind, o.filename) for o in outbox] == [('document', 'poster.svg'), ('photo', 'poster.png')]
