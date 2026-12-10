@@ -34,6 +34,33 @@ The relay forwards edits only for bots with `"forward_edits": 1` in its
 background, so the relay's threads are only busy for a moment per message, and
 it runs at most two answers at a time (`MAX_CONCURRENT_ANSWERS`).
 
+# images
+`generate_image` draws with Nano Banana 3 (`gemini-nano-banana-3`) through
+Vertex AI, always at 2K, the size of a Telegram HQ photo. It takes up to 14 input
+images, and a reply to a picture or file the bot sent brings that file back to
+work on. Besides a picture it makes, when asked:
+* a transparent PNG (a cutout, or an asset drawn with no background);
+* the layers of one image: an opaque background with the objects removed, then
+  one transparent PNG per object, back to front, all the same size, so they stack
+  back into the original in any editor;
+* an editable SVG with live text, plus a PNG preview.
+
+Transparent PNGs, layers and SVGs go to the chat as files: Telegram would turn a
+photo into a JPEG and lose the transparency. Layers and SVGs take about a minute
+and cost several images.
+
+Vertex needs a service account with the Vertex AI User role. Put its JSON key in
+`.env`, base64-encoded on one line (`base64 -w0 key.json`), as
+`VERTEX_SA_JSON_B64`. Nano Banana 3 runs only in location `global`, the default.
+Without the key the tool uses `GEMINI_API_KEY` and Nano Banana Pro
+(`gemini-3-pro-image`), which makes plain pictures only. To roll back on Vertex,
+set `GEMINI_IMAGE_MODEL=gemini-3-pro-image` and recreate the container.
+
+An SVG, one the bot made or one a user sends as a file, is edited as text and
+converted to PNG in the sandbox, never in the head: an uploaded SVG is untrusted
+input. The image has `resvg_py` and the DejaVu fonts for that (Latin, Cyrillic,
+Georgian).
+
 # tests
 `tests/` runs the real app with a fake Telegram bot and a fake model: no Docker,
 no Telegram, no Claude.
