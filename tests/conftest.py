@@ -283,6 +283,55 @@ def message(chat_id, message_id, text=None, *, sender=None, chat_type=None, date
     return msg
 
 
+def gemini_response(*pictures, text=None, finish_reason='STOP', thoughts=(), empty_parts=0):
+    """A real google.genai response, shaped as Nano Banana 3 sends one.
+
+    `pictures` are bytes (a PNG) or (mime type, bytes). `thoughts` are images in
+    thought parts, which must be skipped; `empty_parts` parts carry only a
+    thought signature, as SVG answers start (measured 2026-12-10).
+    """
+    from google.genai import types
+    parts = [types.Part(thought_signature=b'sig') for _ in range(empty_parts)]
+    parts += [types.Part(thought=True, inline_data=types.Blob(mime_type='image/png', data=data))
+              for data in thoughts]
+    for picture in pictures:
+        mime, data = picture if isinstance(picture, tuple) else ('image/png', picture)
+        parts.append(types.Part(inline_data=types.Blob(mime_type=mime, data=data)))
+    if text is not None:
+        parts.append(types.Part(text=text))
+    content = types.Content(role='model', parts=parts) if parts else None
+    return types.GenerateContentResponse(
+        candidates=[types.Candidate(content=content, finish_reason=finish_reason)])
+
+
+class FakeGemini:
+    """Stands in for the genai client: records each request, answers in turn.
+
+    A response may be an exception, which the call raises. `during(request)`
+    runs in the call's thread before it answers, to block or count.
+    """
+
+    def __init__(self, *responses, during=None):
+        self.responses = list(responses)
+        self.requests = []
+        self.during = during
+        self.models = self
+
+    def generate_content(self, model, contents, config):
+        request = SimpleNamespace(model=model, contents=contents, config=config)
+        self.requests.append(request)
+        if self.during:
+            self.during(request)
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    def install(self, env, monkeypatch):
+        monkeypatch.setattr(env.tools_cli, 'genai_client', lambda: (self, 'fake-image-model'))
+        return self
+
+
 def history_dir(env, chat_id):
     return env.path / 'data' / 'users' / str(chat_id) / 'chats' / str(chat_id)
 

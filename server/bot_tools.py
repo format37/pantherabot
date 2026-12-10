@@ -362,16 +362,23 @@ def build_tools(chat_id, message_id, outbox):
 
     @tool(
         'generate_image',
-        'Generate an image with Gemini for the chat. Use whenever the user asks '
-        'to generate, create, draw or edit an image. The image reaches the chat '
-        'with your reply, just before its text.',
+        'Generate an image with Gemini (Nano Banana 3, 2K) for the chat. Use '
+        'whenever the user asks to generate, create, draw or edit an image. The '
+        'result reaches the chat with your reply, just before its text.',
         {
             'type': 'object',
             'properties': {
-                'prompt': {'type': 'string', 'description': 'What to draw.'},
+                'prompt': {'type': 'string', 'description': 'What to draw, or what to do with the input images.'},
                 'file_list': {
                     'type': 'array', 'items': {'type': 'string'},
-                    'description': 'Optional input images to edit or compose.',
+                    'description': f'Optional input images to edit or compose, at most '
+                                   f'{tools_cli.MAX_INPUT_IMAGES}. With several, refer to '
+                                   f'them in the prompt as image 1, image 2, ... in this order.',
+                },
+                'aspect_ratio': {
+                    'type': 'string', 'enum': list(tools_cli.ASPECT_RATIOS),
+                    'description': 'Only when the user asks for a shape. Omitted, the model '
+                                   'picks one from the prompt, and an edit keeps the input\'s.',
                 },
             },
             'required': ['prompt'],
@@ -386,12 +393,19 @@ def build_tools(chat_id, message_id, outbox):
         if outbox_room() < tools_cli.TELEGRAM_PHOTO_MAX_BYTES:
             return outbox_full(tools_cli.TELEGRAM_PHOTO_MAX_BYTES)
         try:
-            photo, caption = await tools_cli.make_image(args['prompt'], files or None)
+            items, note = await tools_cli.make_image(
+                args['prompt'], files, args.get('aspect_ratio') or None)
+        except tools_cli.ImageRequestError as e:
+            return _error(str(e))
         except Exception as e:
             return _text(f'Image generation failed: {e}')
-        outbox.append(Outgoing('photo', photo, tools_cli.photo_filename(photo), caption,
-                               parse_mode='MarkdownV2', cache_inline=True))
-        return _text('Image generated. It will be sent to the chat with your reply.')
+        size = sum(len(item.data) for item in items)
+        if size > outbox_room():
+            return outbox_full(size)
+        for item in items:
+            outbox.append(Outgoing(item.kind, item.data, item.filename, item.caption,
+                                   parse_mode='MarkdownV2', cache_inline=item.kind == 'photo'))
+        return _text(note)
 
     @tool(
         'wolfram_alpha',

@@ -5,10 +5,8 @@ import sys
 import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
-
-from conftest import (ALICE, BOB, GROUP, OWNER, Background, message, park, records,
-                      wait_until)
+from conftest import (ALICE, BOB, GROUP, OWNER, Background, FakeGemini, gemini_response,
+                      message, park, records, wait_until)
 
 EDITED = 1758000100          # 2025-09-16 05:21:40 UTC
 
@@ -218,16 +216,7 @@ async def asyncio_to_thread(fn, *args, **kwargs):
 
 def gemini_drawing(env, monkeypatch, images):
     """A fake Gemini that returns the next of `images` on each call."""
-    queue = list(images)
-
-    class Models:
-        def generate_content(self, model, contents, config):
-            data = queue.pop(0)
-            part = SimpleNamespace(inline_data=SimpleNamespace(data=data), text=None)
-            return SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[part]))])
-
-    monkeypatch.setattr(env.tools_cli, 'genai_client',
-                        lambda: (SimpleNamespace(models=Models()), 'fake-image-model'))
+    FakeGemini(*(gemini_response(data) for data in images)).install(env, monkeypatch)
 
 
 def test_outbox_of_a_cancelled_attempt_is_never_sent(env, client, monkeypatch):

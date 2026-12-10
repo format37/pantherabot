@@ -28,6 +28,7 @@ from google import genai
 from google.genai import types
 import mimetypes
 import base64
+from dataclasses import dataclass
 
 import memory
 
@@ -106,12 +107,37 @@ async def wolfram_alpha(query):
         return f"Wolfram|Alpha error: {e}"
 
 
-IMAGE_MODEL_VERTEX = "gemini-3-pro-image"          # Nano Banana Pro: the strongest image model on Vertex AI (2026-09-06)
-IMAGE_MODEL_DEVELOPER = "gemini-3-pro-image"       # the same model on the Developer API; gemini-3.1-flash-image is the cheaper, faster alternative
+IMAGE_MODEL_VERTEX = "gemini-nano-banana-3"        # Nano Banana 3 (2026-12-10): Vertex AI, location `global` only
+IMAGE_MODEL_DEVELOPER = "gemini-3-pro-image"       # Nano Banana 3 is not on the Developer API; Nano Banana Pro is
+
+# One size for every picture: what a Telegram HQ photo shows, and the most that
+# layers and SVG take. A 2K 4:3 picture is 2336x1752, a 4.3 MB JPEG, drawn in
+# 15 s (measured 2026-12-10).
+IMAGE_SIZE = "2K"
+# The ratios the API takes as a preset; any other is an HTTP 400. Without one
+# the model picks from the prompt, and an edit keeps its input's ratio.
+ASPECT_RATIOS = ('1:1', '3:2', '2:3', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9',
+                 '21:9', '1:4', '4:1', '1:8', '8:1')
+# Input images in one request. The model reads PNG, JPEG, WebP, HEIC and HEIF;
+# not SVG.
+MAX_INPUT_IMAGES = 14
 
 # Telegram turns every photo into a JPEG and refuses one over 10 MB. A 4K PNG
 # from Gemini is 16–24 MB, so it is encoded here first (see as_telegram_photo).
 TELEGRAM_PHOTO_MAX_BYTES = 10 * 1024 * 1024
+
+
+class ImageRequestError(ValueError):
+    """A request refused before the paid call; the message tells the model what to do."""
+
+
+@dataclass
+class ImageFile:
+    """One file of a generated result, as it goes to the chat."""
+    kind: str                       # 'photo' or 'document'
+    data: bytes
+    filename: str
+    caption: str | None = None      # MarkdownV2
 
 
 def genai_client():
@@ -158,68 +184,141 @@ def as_telegram_photo(image_data):
     return buf.getvalue()
 
 
-async def make_image(prompt, file_list=None):
-    """(photo bytes, MarkdownV2 caption) for a prompt, drawn by Gemini (nano banana).
+def _is_svg(path, data):
+    """Whether a file is an SVG, whatever its name says."""
+    if mimetypes.guess_type(path)[0] == 'image/svg+xml':
+        return True
+    head = data[:1024].lstrip(b'\xef\xbb\xbf \t\r\n').lower()
+    return head.startswith(b'<svg') or (head.startswith(b'<?xml') and b'<svg' in head)
 
-    The bytes are what Telegram accepts as a photo. Raises on any failure.
-    """
-    client, model = genai_client()
 
+def input_parts(file_list):
+    """The input images as request parts, refusing what the model cannot read."""
+    if len(file_list) > MAX_INPUT_IMAGES:
+        raise ImageRequestError(
+            f'{len(file_list)} input images: the image model takes at most {MAX_INPUT_IMAGES}.')
     parts = []
-    if file_list:
-        for file_path in file_list:
-            with open(file_path, "rb") as img_file:
-                image_bytes = img_file.read()
-            mime_type, _ = mimetypes.guess_type(file_path)
-            if not mime_type or not mime_type.startswith('image/'):
-                mime_type = "image/jpeg"
-            parts.append(types.Part.from_bytes(mime_type=mime_type, data=image_bytes))
+    for path in file_list:
+        with open(path, 'rb') as f:
+            data = f.read()
+        if _is_svg(path, data):
+            raise ImageRequestError(
+                f'{path} is an SVG, which the image model cannot read. Convert it to PNG '
+                f'in the sandbox (run_command) and pass the PNG instead.')
+        mime_type, _ = mimetypes.guess_type(path)
+        if not mime_type or not mime_type.startswith('image/'):
+            mime_type = 'image/jpeg'
+        parts.append(types.Part.from_bytes(mime_type=mime_type, data=data))
+    return parts
 
-    parts.append(types.Part.from_text(text=prompt))
-    contents = [types.Content(role="user", parts=parts)]
 
-    generate_content_config = types.GenerateContentConfig(
-        response_modalities=["IMAGE", "TEXT"],
-        image_config=types.ImageConfig(
-            aspect_ratio="16:9",
-            image_size="4K",
-        ),
+def image_config(aspect_ratio=None):
+    """The request's config: 2K, and the aspect ratio only when one is asked for."""
+    if aspect_ratio and aspect_ratio not in ASPECT_RATIOS:
+        raise ImageRequestError(
+            f'aspect_ratio {aspect_ratio!r} is not one of {", ".join(ASPECT_RATIOS)}; '
+            f'describe any other ratio in the prompt instead.')
+    image = {'image_size': IMAGE_SIZE}
+    if aspect_ratio:
+        image['aspect_ratio'] = aspect_ratio
+    return types.GenerateContentConfig(
+        response_modalities=['IMAGE', 'TEXT'],
+        image_config=types.ImageConfig(**image),
     )
 
-    # Off the event loop: the call takes 40-70 s, and on the loop it froze
+
+def _name(value):
+    return getattr(value, 'name', None) or str(value)
+
+
+def read_response(response):
+    """([(mime type, bytes)], text) of a response: every image, in order.
+
+    Thought parts are skipped, and so are parts that carry neither an image nor
+    text (Nano Banana 3 sends some with only a thought signature). Raises,
+    naming the reason, when the model did not finish with STOP.
+    """
+    candidates = response.candidates or []
+    if not candidates:
+        feedback = response.prompt_feedback
+        if feedback and feedback.block_reason:
+            detail = f': {feedback.block_reason_message}' if feedback.block_reason_message else ''
+            raise RuntimeError(f'the request was blocked ({_name(feedback.block_reason)}){detail}')
+        raise RuntimeError('the model returned no answer')
+    candidate = candidates[0]
+    if candidate.finish_reason != types.FinishReason.STOP:
+        detail = f': {candidate.finish_message}' if candidate.finish_message else ''
+        raise RuntimeError(f'the model stopped with {_name(candidate.finish_reason)}{detail}')
+    pictures, texts = [], []
+    parts = candidate.content.parts if candidate.content and candidate.content.parts else []
+    for part in parts:
+        if part.thought:
+            continue
+        if part.inline_data and part.inline_data.data:
+            pictures.append((part.inline_data.mime_type or '', part.inline_data.data))
+        elif part.text and part.text.strip():
+            texts.append(part.text.strip())
+    text = '\n'.join(texts) or None
+    if not pictures:
+        said = f'; the model said: {text[:500]}' if text else ''
+        raise RuntimeError(f'No image data returned{said}')
+    return pictures, text
+
+
+def _caption(text):
+    """A MarkdownV2 spoiler with what the model said, or else the prompt."""
+    return f"||{escape_markdown(text[:1000])}||"
+
+
+def _extension(data):
+    if data[:3] == b'\xff\xd8\xff':
+        return 'jpg'
+    if data[:8] == b'\x89PNG\r\n\x1a\n':
+        return 'png'
+    return 'webp' if data[8:12] == b'WEBP' else 'png'
+
+
+def image_files(pictures, caption_text):
+    """(files for the chat, a note for the model) of the pictures of a response.
+
+    Every picture goes as a photo, in order; the caption rides on the first.
+    Encoding a big PNG is seconds of work: call this in a thread.
+    """
+    files = []
+    for i, (_, data) in enumerate(pictures, 1):
+        photo = as_telegram_photo(data)
+        stem = 'image' if len(pictures) == 1 else f'image-{i}'
+        files.append(ImageFile('photo', photo, f'{stem}.{_extension(photo)}',
+                               _caption(caption_text) if i == 1 else None))
+    if len(files) == 1:
+        note = 'Image generated. It will be sent to the chat with your reply.'
+    else:
+        note = f'{len(files)} images generated. They will be sent to the chat with your reply.'
+    return files, note
+
+
+async def make_image(prompt, file_list=None, aspect_ratio=None):
+    """(files, note): what Gemini draws for a prompt, ready for the chat.
+
+    Raises ImageRequestError, before any paid call, for a request the model
+    cannot take, and any other exception when the call fails.
+    """
+    config = image_config(aspect_ratio)
+    parts = await asyncio.to_thread(input_parts, list(file_list or []))
+    client, model = genai_client()
+    contents = [types.Content(role='user', parts=parts + [types.Part.from_text(text=prompt)])]
+
+    # Off the event loop: the call takes 15-70 s, and on the loop it froze
     # every chat for that long (2026-09-10..16: the log went silent for
     # 37-42 s per image, and a group message sat unread for 35 s).
     response = await asyncio.to_thread(
         client.models.generate_content,
         model=model,
         contents=contents,
-        config=generate_content_config,
+        config=config,
     )
-
-    image_data = None
-    text_response = None
-
-    for part in response.candidates[0].content.parts:
-        if part.inline_data and part.inline_data.data:
-            image_data = part.inline_data.data
-        elif part.text:
-            text_response = part.text
-
-    if not image_data:
-        raise RuntimeError("No image data returned")
-
-    caption_text = text_response if text_response else prompt
-    if len(caption_text) > 1000:
-        caption_text = caption_text[:1000]
-    caption = f"||{escape_markdown(caption_text)}||"
-
-    # Encoding a 4K PNG is seconds of work as well.
-    photo = await asyncio.to_thread(as_telegram_photo, image_data)
-    return photo, caption
-
-
-def photo_filename(photo):
-    return 'image.jpg' if photo[:3] == b'\xff\xd8\xff' else 'image.png'
+    pictures, text = read_response(response)
+    return await asyncio.to_thread(image_files, pictures, text or prompt)
 
 
 def remember_inline_photo(chat_id, file_id):
@@ -230,28 +329,28 @@ def remember_inline_photo(chat_id, file_id):
         f.write("")
 
 
-async def generate_image(prompt, chat_id, message_id, file_list=None):
-    """Generate an image with Gemini and send it to the Telegram chat at once.
+async def generate_image(prompt, chat_id, message_id, file_list=None, aspect_ratio=None):
+    """Generate images with Gemini and send them to the Telegram chat at once.
 
     The operator's entry point. The model's generate_image tool (bot_tools)
-    holds the image for its answer instead.
+    holds the files for its answer instead.
     """
     check_chat_id(chat_id)
     try:
-        photo, caption = await make_image(prompt, file_list)
-        sent_message = await asyncio.to_thread(
-            bot.send_photo,
-            chat_id=int(chat_id),
-            photo=photo,
-            reply_to_message_id=int(message_id),
-            caption=caption,
-            parse_mode="MarkdownV2",
+        files, _ = await make_image(prompt, file_list, aspect_ratio)
+        for item in files:
             # The message being answered may be gone by the time an image is
             # ready; losing the image over that is worse than losing the link.
-            allow_sending_without_reply=True,
-        )
-        remember_inline_photo(chat_id, sent_message.photo[-1].file_id)
-        return "Image generated and sent to the chat"
+            common = dict(chat_id=int(chat_id), reply_to_message_id=int(message_id),
+                          caption=item.caption, parse_mode='MarkdownV2',
+                          allow_sending_without_reply=True)
+            if item.kind == 'photo':
+                sent = await asyncio.to_thread(bot.send_photo, photo=item.data, **common)
+                remember_inline_photo(chat_id, sent.photo[-1].file_id)
+            else:
+                await asyncio.to_thread(bot.send_document, document=item.data,
+                                        visible_file_name=item.filename, **common)
+        return f"Sent to the chat: {', '.join(item.filename for item in files)}"
     except Exception as e:
         return f"Image generation failed: {e}"
 
