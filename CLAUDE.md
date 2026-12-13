@@ -52,7 +52,7 @@ Two containers: `panthera_gptaidbot` (the head: FastAPI, the Claude CLI, every s
 - `generate()`: calls `_claude_agent_query()`, strips tool-name artifacts, retries an empty answer; saves nothing
 - `_claude_agent_query()`: `claude_agent_sdk.query()` with no built-in tools and the in-process MCP server
 
-**edits.py** — the edit rule: attempts, cancellation, the pre-send check, the regeneration cap, and the limit of `MAX_CONCURRENT_ANSWERS` answers at once.
+**edits.py** — the edit rule: attempts, cancellation, the pre-send check, the regeneration cap, and the limit of `MAX_CONCURRENT_ANSWERS` answers at once. Files that arrive apart from their text restart an answer by the same means (`record_attachment()`).
 
 **bot_tools.py** — the model's tools, as an in-process MCP server built per attempt (`create_bot_server()` / `build_tools()`), with chat_id and message_id in closures: `run_command` (sandbox), `view_image`, `send_file`, `generate_image`, `wolfram_alpha`, `web_search` / `deep_research` (Perplexity), `render_math`, `remember` / `forget` / `replace_memory`, `update_system_prompt` / `reset_system_prompt`, `set_model` / `set_effort`.
 
@@ -119,6 +119,8 @@ Stored per chat in `data/users/{chat_id}/chats/{chat_id}/`, one JSON file per re
 2. An edit never answers and never runs a command. A sent answer is final.
 3. If an answer is being generated from a context that includes the message, the running attempt is cancelled (its CLI ends about 5 s later, its sandbox command at once). The answer is regenerated once edits stop for `DEBOUNCE_SECONDS` (waiting `MAX_SETTLE_SECONDS` at most), at most `MAX_REGENERATIONS` times; after that the next attempt is sent as is.
 4. An album is found by the edited item's id or, for the other items, among the nine ids before it (the album is filed under its first item). An album still being collected just gets the new caption; a caption change that leaves the album's text the same only updates the record's `captions`.
+
+**Files sent apart from their text.** Telegram can deliver one send as two messages: the text, then its photos as a message, or an album, with no caption (seen with a 985-character text, which the client did not make the caption). The answer starts when the text arrives, before the photos are saved (an album waits `MEDIA_GROUP_WAIT_SECONDS`), and on 2026-12-13 it said that no photo was attached. So a message with files and no text, from the sender of a message that is being answered and dated within `edits.ATTACHMENT_SECONDS` of it, restarts that answer as an edit does (`edits.record_attachment()`, called right after the record is saved) and starts no answer of its own. The logs then show `files of the request arrived as message N: cancelling ...`. Once the answer is sent, or past the regeneration cap, such a message is handled as before: saved, and answered only if it would be anyway (an album in a private chat).
 
 ### Message Formatting
 

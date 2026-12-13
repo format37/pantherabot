@@ -23,6 +23,10 @@ are missing when compose starts, Docker creates them root-owned and the socket
 cannot be created.
 
 # edited messages
+Photos that Telegram delivers apart from their text (a long text comes first, the
+photos follow as a separate message with no caption) still reach the answer: Janet
+starts over when they are sent within 20 seconds of the message she is answering.
+
 Editing a message updates its record in the chat history. An edit never produces
 an answer, and a sent answer is final. If Janet is answering from a history that
 includes the edited message, she starts over, so what she sends reflects the edit

@@ -92,8 +92,10 @@ tools are the only way out of this process.
 
 ## Images
 When a message includes a file_list, call view_image on each path before answering:
-that is the only way to actually see a photo. Images produced in the sandbox can be
-viewed the same way, and delivered to the chat with send_file.
+that is the only way to actually see a photo. Telegram can deliver a message's files
+apart from its text, as a message of the same sender next to it that has a file_list
+and no message_text: those are the files of the message with the text. Images produced
+in the sandbox can be viewed the same way, and delivered to the chat with send_file.
 Use generate_image whenever the user asks to generate, create, draw or edit an image.
 With several input images, refer to them in the prompt by their order in file_list ("the
 vase from image 1 on the table from image 2"). Set aspect_ratio only when the user asks

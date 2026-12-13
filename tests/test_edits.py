@@ -634,3 +634,119 @@ def test_outbox_has_a_size_limit(env, client, monkeypatch):
     assert results[1]['is_error'] and 'not sent' in results[1]['content'][0]['text']
     assert results[2]['is_error']
     assert [(e['kind'], e.get('name')) for e in env.events] == [('document', 'big.bin'), ('rich', None)]
+
+
+FILE_1, FILE_2 = '/TESTTOKEN/photos/n1.jpg', '/TESTTOKEN/photos/n2.jpg'
+
+
+def parked_first(env):
+    """The first attempt waits to be released; every attempt names the files it was shown."""
+    async def script(call):
+        if call.index == 0:
+            await park(call)
+        return f'saw {sum(path in call.prompt for path in (FILE_1, FILE_2))} file(s)'
+
+    env.llm.script = script
+
+
+def test_photos_sent_apart_from_their_text_restart_the_answer(env, client, monkeypatch):
+    """2026-12-13: a long text arrived as a text message, then its photos as an album with no caption."""
+    monkeypatch.setattr(env.server, 'MEDIA_GROUP_WAIT_SECONDS', 0.2)
+    parked_first(env)
+    asking = Background(client, '/message', message(GROUP, 136, '/* what is on the photo?', sender=ALICE))
+    env.llm.wait_for_calls(1)
+
+    client.post('/message', json=message(GROUP, 137, photo='n1', media_group_id='g9', sender=ALICE))
+    client.post('/message', json=message(GROUP, 138, photo='n2', media_group_id='g9', sender=ALICE,
+                                         date=1758000001))
+    assert wait_until(lambda: env.llm.calls[0].cancelled, timeout=5), 'the album did not cancel the attempt'
+    asking.join()
+
+    first, second = env.llm.calls
+    assert FILE_1 not in first.prompt
+    assert current_message(second).endswith('message_text: /* what is on the photo?')
+    assert [(e['text'], e['reply_to']) for e in sent(env, GROUP)] == [('saw 2 file(s)', 136)]
+    assert [(r['type'], r['_file'].rpartition('_')[2]) for r in records(env, GROUP)] == [
+        ('HumanMessage', '136.json'), ('HumanMessage', '137.json'), ('AIMessage', '136.json')]
+
+
+def test_private_album_sent_apart_from_its_text_gets_one_answer(env, client, monkeypatch):
+    monkeypatch.setattr(env.server, 'MEDIA_GROUP_WAIT_SECONDS', 0.2)
+    parked_first(env)
+    asking = Background(client, '/message', message(ALICE, 10, 'what is on the photo?'))
+    env.llm.wait_for_calls(1)
+
+    client.post('/message', json=message(ALICE, 11, photo='n1', media_group_id='g9'))
+    client.post('/message', json=message(ALICE, 12, photo='n2', media_group_id='g9'))
+    asking.join()
+    time.sleep(0.5)                 # an answer to the album itself would start now
+
+    assert len(env.llm.calls) == 2 and env.llm.calls[0].cancelled
+    assert [(e['text'], e['reply_to']) for e in sent(env, ALICE)] == [('saw 2 file(s)', 10)]
+
+
+def test_single_photo_sent_right_after_its_question_restarts_the_answer(env, client):
+    parked_first(env)
+    asking = Background(client, '/message', message(ALICE, 10, 'what is this?'))
+    env.llm.wait_for_calls(1)
+
+    client.post('/message', json=message(ALICE, 11, photo='n1', date=1758000012))
+    asking.join()
+
+    assert len(env.llm.calls) == 2 and env.llm.calls[0].cancelled
+    assert [e['text'] for e in sent(env, ALICE)] == ['saw 1 file(s)']
+
+
+def test_other_photos_do_not_restart_an_answer(env, client):
+    """Somebody else's photo, a late one, and one with a caption are messages of their own."""
+    async def script(call):
+        await park(call)
+        return 'answered'
+
+    env.llm.script = script
+    asking = Background(client, '/message', message(GROUP, 20, '/* question', sender=ALICE))
+    call = env.llm.wait_for_calls(1)
+
+    client.post('/message', json=message(GROUP, 21, photo='n1', sender=BOB))
+    client.post('/message', json=message(GROUP, 22, photo='n2', sender=ALICE, date=1758000060))
+    client.post('/message', json=message(GROUP, 23, caption='my cat', photo='n3', sender=ALICE))
+    time.sleep(0.3)
+    call.release.set()
+    asking.join()
+
+    assert len(env.llm.calls) == 1 and not call.cancelled
+    assert [e['text'] for e in sent(env, GROUP)] == ['answered']
+
+
+def test_album_with_no_caption_is_still_answered_in_private(env, client, monkeypatch):
+    """Nothing is being answered: the album is a message of its own, as before."""
+    monkeypatch.setattr(env.server, 'MEDIA_GROUP_WAIT_SECONDS', 0.2)
+    client.post('/message', json=message(ALICE, 10, 'hello'))
+    client.post('/message', json=message(ALICE, 11, photo='n1', media_group_id='g9'))
+    client.post('/message', json=message(ALICE, 12, photo='n2', media_group_id='g9'))
+    assert wait_until(lambda: len(sent(env, ALICE)) == 2)
+    assert [e['reply_to'] for e in sent(env, ALICE)] == [10, 11]
+
+
+def test_files_that_arrive_past_the_cap_do_not_restart_the_answer(env, client, monkeypatch):
+    """The last attempt is sent as it is; in a private chat the album then gets its own answer."""
+    monkeypatch.setattr(env.server, 'MEDIA_GROUP_WAIT_SECONDS', 0.2)
+    monkeypatch.setattr(env.edits, 'MAX_REGENERATIONS', 0)
+
+    async def script(call):
+        if call.index == 0:
+            await park(call)
+        return f'answer {call.index + 1}'
+
+    env.llm.script = script
+    asking = Background(client, '/message', message(ALICE, 10, 'what is on the photo?'))
+    call = env.llm.wait_for_calls(1)
+
+    client.post('/message', json=message(ALICE, 11, photo='n1', media_group_id='g9'))
+    env.llm.wait_for_calls(2)
+    call.release.set()
+    asking.join()
+
+    assert not call.cancelled
+    assert wait_until(lambda: len(sent(env, ALICE)) == 2)
+    assert sorted((e['text'], e['reply_to']) for e in sent(env, ALICE)) == [('answer 1', 10), ('answer 2', 11)]

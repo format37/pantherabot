@@ -360,12 +360,13 @@ def deliver(chat_id, reply_to, answer, outbox, filename):
 
 
 async def call_llm_response(chat_id, message_id, message_text, reply, tools_enabled=True,
-                            from_history=True):
+                            from_history=True, sender=None, date=None):
     """Answer a message, regenerating while the history it was given is edited.
 
     See edits.py. Each attempt reads the history and generates; files its
     tools produce wait in the attempt's outbox. Only the attempt that passes
-    the pre-send check is saved and sent.
+    the pre-send check is saved and sent. `sender` and `date` are the
+    message's: files Telegram delivers apart from it restart the answer too.
     """
     async def attempt(generation):
         system_prompt, user_prompt, context = panthera.prepare_prompt(
@@ -390,7 +391,7 @@ async def call_llm_response(chat_id, message_id, message_text, reply, tools_enab
             deliver, chat_id, message_id if reply else None, answer, outbox, filename
         )
 
-    await edits.answer(chat_id, message_id, attempt, commit)
+    await edits.answer(chat_id, message_id, attempt, commit, sender=sender, date=date)
 
 
 # Answers run as tasks of their own. The request that brought a message
@@ -575,13 +576,22 @@ async def flush_media_group(media_group_id: str):
     panthera.save_record(chat_id, message_id, record)
     message_text = record['text']
 
+    # An album with no caption may be the photos of a message that is being
+    # answered (Telegram can deliver a text and its photos as two messages).
+    # That answer takes them, and the album gets none of its own.
+    if text == '' and files and edits.record_attachment(
+            chat_id, message_id, original_message['from']['id'], original_message['date']):
+        return
+
     # Process the complete media group only if conditions are met
     # (same conditions as in main message handler: private chat, prefix, or reply to bot)
     # The prefix may be on any item's caption.
     prefixed = any(caption.startswith(('/*', '/.')) for caption in captions.values())
     if should_answer(original_message, chat_type, prefixed):
         answer_in_background(chat_id, message_id, message_text, True,
-                             tools_enabled=tools_enabled)
+                             tools_enabled=tools_enabled,
+                             sender=original_message['from']['id'],
+                             date=original_message['date'])
 
 @app.post("/message")
 async def call_message(request: Request, authorization: str = Header(None)):
@@ -912,6 +922,10 @@ Commands:
     message_text = record['text']
 
     if text == '':
+        # Files with no text may belong to a message that is being answered.
+        if files:
+            edits.record_attachment(chat_id, message["message_id"],
+                                    message['from']['id'], message['date'])
         return JSONResponse(content={
             "type": "empty",
             "body": ''
@@ -919,7 +933,8 @@ Commands:
 
     if should_answer(message, message['chat']['type'], text.startswith(('/*', '/.'))):
         answer_in_background(chat_id, message["message_id"], message_text, True,
-                             tools_enabled=tools_enabled)
+                             tools_enabled=tools_enabled,
+                             sender=message['from']['id'], date=message['date'])
         
     return JSONResponse(content={
         "type": "empty",
