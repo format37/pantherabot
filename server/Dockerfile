@@ -19,6 +19,7 @@ COPY memory.py /server
 COPY bot_tools.py /server
 COPY edits.py /server
 COPY research.py /server
+COPY kindle.py /server
 COPY exec_service.py /server
 RUN chown -R appuser:appuser /server
 

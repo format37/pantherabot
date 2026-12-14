@@ -12,7 +12,7 @@ chat: there is no chat_id parameter on any tool.
 Tools never send to the chat themselves. What they produce goes to the
 attempt's outbox and is sent with the answer, only once the answer has passed
 the pre-send check for edits (edits.py): an attempt that is thrown away takes
-its images with it.
+its images with it. A book for the Kindle waits there too (kindle.Book).
 """
 import asyncio
 import base64
@@ -25,6 +25,7 @@ from dataclasses import dataclass
 import httpx
 from claude_agent_sdk import create_sdk_mcp_server, tool
 
+import kindle
 import memory
 import research
 import tools_cli
@@ -86,6 +87,7 @@ TOOL_NAMES = [
     'reset_system_prompt',
     'set_effort',
     'set_model',
+    'send_to_kindle',     # served only where kindle.available()
 ]
 
 
@@ -609,11 +611,86 @@ def build_tools(chat_id, message_id, outbox):
     async def reset_system_prompt(args):
         return _text(await tools_cli.reset_system_prompt(chat_id=chat_id))
 
+    @tool(
+        'send_to_kindle',
+        'Make a book of an HTML document and e-mail it to the Kindle. The book is '
+        'built and checked now, and e-mailed when your reply is sent. Returns the '
+        'build report, with lint findings, and the first pages as images. Calling '
+        'it again with the same title replaces the book.',
+        {
+            'type': 'object',
+            'properties': {
+                'title': {'type': 'string',
+                          'description': 'The book\'s name in the Kindle library: 2-3 words, no date.'},
+                'html': {'type': 'string',
+                         'description': 'The whole book as one HTML document; every <h1> starts a chapter.'},
+                'path': {'type': 'string',
+                         'description': 'Instead of html: an HTML file in the working directory.'},
+                'cover': {'type': 'string',
+                          'description': 'The picture on the cover: a concrete subject, no text.'},
+            },
+            'required': ['title', 'cover'],
+        },
+    )
+    async def send_to_kindle(args):
+        title = ' '.join((args.get('title') or '').split())
+        if not title:
+            return _error('the title is empty')
+        html = args.get('html') or ''
+        if args.get('path'):
+            try:
+                path = _resolve(args['path'], chat_id)
+            except PermissionError as e:
+                return _error(str(e))
+            if not os.path.isfile(path):
+                return _error(f'no such file: {args["path"]}')
+            if os.path.getsize(path) > 4 * kindle.MAX_HTML_CHARS:
+                return _error(f'the file is too large for a book ({os.path.getsize(path)} bytes)')
+            try:
+                html = (await asyncio.to_thread(_read_bytes, path)).decode('utf-8')
+            except (OSError, UnicodeDecodeError) as e:
+                return _error(f'could not read the file as UTF-8 text: {e}')
+        if not html.strip():
+            return _error('nothing to send: pass the document as html, or as path')
+        if len(html) > kindle.MAX_HTML_CHARS:
+            return _error(f'the document is too long for a book ({len(html)} characters, '
+                          f'limit {kindle.MAX_HTML_CHARS})')
+
+        def earlier():
+            return next((item for item in outbox
+                         if isinstance(item, kindle.Book) and item.title == title), None)
+
+        def failed(why):
+            # The earlier book's document is replaced by now: it cannot go either.
+            if earlier() is not None:
+                outbox.remove(earlier())
+            return _error(f'{why} Nothing will be sent to the Kindle.')
+
+        try:
+            book, report, pages = await kindle.build(
+                title, html, ' '.join((args.get('cover') or '').split()), earlier())
+        except kindle.KindleError as e:
+            return failed(f'The book was not built: {e}')
+        except Exception as e:
+            logger.error(f'send_to_kindle: {type(e).__name__}: {e}')
+            return failed(f'The Kindle server did not answer ({type(e).__name__}: {e}).')
+        if earlier() is not None:
+            outbox.remove(earlier())
+        outbox.append(book)
+        content = [{'type': 'text', 'text': (
+            f'{report}\n\n"{title}" is built. It will be e-mailed to the Kindle when your '
+            f'reply is sent. If the report or the pages show something wrong, call '
+            f'send_to_kindle again with the corrected document and the same title.')}]
+        content += [{'type': 'image', 'mimeType': mime, 'data': data} for mime, data in pages]
+        return {'content': content}
+
     tools = [
         run_command, view_image, send_file, generate_image, wolfram_alpha,
         web_search, deep_research, render_math, remember, forget, replace_memory,
         update_system_prompt, reset_system_prompt, set_effort, set_model,
     ]
+    if kindle.available(chat_id):      # the Kindle is the admin's: only in their own chat
+        tools.append(send_to_kindle)
     return {t.name: t for t in tools}
 
 

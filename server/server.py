@@ -6,6 +6,7 @@ import json
 from panthera import Panthera, record_message_id, record_raw_text
 import bot_tools
 import edits
+import kindle
 import memory
 import research
 import tools_cli
@@ -346,6 +347,30 @@ async def answer_filename(answer):
     return filename
 
 
+async def send_books(chat_id, answer, outbox):
+    """E-mail the books an answer built (kindle.Book) to the Kindle; the answer to send.
+
+    They leave the outbox here, before the answer is saved or sent: the answer
+    says that a book is on its way, so one that is not adds a line that says so.
+    """
+    for book in [item for item in outbox if isinstance(item, kindle.Book)]:
+        outbox.remove(book)
+        try:
+            sent = await kindle.send(book)
+            # The server's first line, without the Kindle's address.
+            done = (sent.splitlines() or ['sent'])[0].rsplit(' to ', 1)[0]
+            logger.info(f'kindle: chat {chat_id}, book {book.book_id}: {done}')
+        except kindle.KindleError as e:
+            logger.error(f'kindle: chat {chat_id}, book {book.book_id} was not sent: {e}')
+            answer += f'\n\n⚠️ The book "{book.title}" was not sent to the Kindle: {e}'
+        except Exception as e:
+            # No answer is not a refusal: the server may still be mailing it.
+            logger.error(f'kindle: chat {chat_id}, book {book.book_id}: {type(e).__name__}: {e}')
+            answer += (f'\n\n⚠️ The book "{book.title}" may not have reached the Kindle: '
+                       f'its server did not answer ({type(e).__name__}).')
+    return answer
+
+
 def deliver(chat_id, reply_to, answer, outbox, filename):
     """Send an answer that passed the pre-send check: its files first, then its text.
 
@@ -383,6 +408,7 @@ async def call_llm_response(chat_id, message_id, message_text, reply, tools_enab
 
     async def commit(result):
         answer, outbox = result
+        answer = await send_books(chat_id, answer, outbox)
         # The history keeps the answer that is actually sent, and only that one.
         if answer:
             panthera.save_to_chat_history(chat_id, answer, message_id, 'AIMessage')
@@ -424,6 +450,13 @@ def reset_reply(chat_id):
             f'Bot: {bot_name}\n'
             f'Model: {tools_cli.get_model(chat_id)}\n'
             f'Effort: {tools_cli.get_effort(chat_id)}')
+
+
+def kindle_help(chat_id):
+    """The /help line on Kindle books (MarkdownV2), in the chats that have the tool."""
+    if not kindle.available(chat_id):
+        return ''
+    return '• Books for the Kindle: ask me to send an article, a report or notes to it\n'
 
 
 def model_help(chat_id):
@@ -735,7 +768,7 @@ async def call_message(request: Request, authorization: str = Header(None)):
 • Image understanding & analysis
 • Python code execution
 • Math formula rendering
-
+""" + kindle_help(message['chat']['id']) + """
 """ + model_help(message['chat']['id']) + """
 
 *Memory & Context*

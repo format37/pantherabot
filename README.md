@@ -65,6 +65,25 @@ converted to PNG in the sandbox, never in the head: an uploaded SVG is untrusted
 input. The image has `resvg_py` and the DejaVu fonts for that (Latin, Cyrillic,
 Georgian).
 
+# kindle books
+In the admin's own chat Janet can send a book to the Kindle: an article, a report,
+study notes, or a file she is given, written as one HTML document. A Kindle server
+([mcp-kindle](https://github.com/format37/mcp-kindle)) turns it into an EPUB,
+renders its diagrams (Mermaid, PlantUML, D2, Graphviz) and formulas, draws a
+cover and e-mails the book to the one Kindle it is set up for. The book is built
+while Janet answers, so she sees the lint report and the first ten pages and can
+correct the document; it is e-mailed only when her answer is sent, so an answer
+that is thrown away after an edit mails nothing.
+
+Put the server's MCP endpoint and one of its `MCP_TOKENS` in `.env`:
+```
+KINDLE_MCP_URL=https://host/kindle/
+KINDLE_MCP_TOKEN=...
+```
+Without the URL the bot has no such tool. With it, the tool exists only in the
+private chats of the ids in `data/admins.txt`: the server has one Kindle, and it
+is the admin's.
+
 # tests
 `tests/` runs the real app with a fake Telegram bot and a fake model: no Docker,
 no Telegram, no Claude.

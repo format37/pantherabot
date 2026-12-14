@@ -15,6 +15,7 @@ from claude_agent_sdk import (
 )
 
 import bot_tools
+import kindle
 import memory
 import tools_cli
 
@@ -484,6 +485,8 @@ You can determine the current date from the message_date field in the current me
                   + FORMATTING_INSTRUCTIONS)
         if tools_enabled:
             prompt += TOOL_INSTRUCTIONS
+            if kindle.available(chat_id):
+                prompt += kindle.INSTRUCTIONS
         prompt += memory.render_for_prompt(chat_id)
         return prompt
 
