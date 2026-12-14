@@ -87,7 +87,7 @@ TOOL_NAMES = [
     'reset_system_prompt',
     'set_effort',
     'set_model',
-    'send_to_kindle',     # served only where kindle.available()
+    'send_to_kindle',     # served only to the senders of kindle.allowed()
 ]
 
 
@@ -240,8 +240,12 @@ async def sandbox_exec(chat_id, command, timeout):
         return resp.json()
 
 
-def build_tools(chat_id, message_id, outbox):
-    """The bot's tools for one attempt, by name. chat_id/message_id live in closures."""
+def build_tools(chat_id, message_id, outbox, kindle_enabled=False):
+    """The bot's tools for one attempt, by name. chat_id/message_id live in closures.
+
+    `kindle_enabled`: the sender of the message being answered may send books
+    to the Kindle (kindle.allowed), so the attempt gets send_to_kindle.
+    """
     chat_id = str(chat_id)
     message_id = str(message_id)
 
@@ -689,14 +693,14 @@ def build_tools(chat_id, message_id, outbox):
         web_search, deep_research, render_math, remember, forget, replace_memory,
         update_system_prompt, reset_system_prompt, set_effort, set_model,
     ]
-    if kindle.available(chat_id):      # the Kindle is the admin's: only in their own chat
+    if kindle_enabled:
         tools.append(send_to_kindle)
     return {t.name: t for t in tools}
 
 
-def create_bot_server(chat_id, message_id, outbox):
+def create_bot_server(chat_id, message_id, outbox, kindle_enabled=False):
     """Build the per-request MCP server; files the tools produce go to `outbox`."""
     return create_sdk_mcp_server(
         name='bot', version='1.0.0',
-        tools=list(build_tools(chat_id, message_id, outbox).values()),
+        tools=list(build_tools(chat_id, message_id, outbox, kindle_enabled).values()),
     )

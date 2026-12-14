@@ -468,7 +468,7 @@ class Panthera:
         name = ' '.join(part for part in (sender.get('first_name'), sender.get('last_name')) if part)
         return f"user_name: {login}\nfull_name: {name or '(no name)'}"
 
-    def get_system_prompt(self, chat_id, tools_enabled=True):
+    def get_system_prompt(self, chat_id, tools_enabled=True, kindle_enabled=False):
         """Base prompt + formatting rules, plus tool docs and memory when allowed."""
         custom_prompt_path = f'./data/custom_prompts/{chat_id}.txt'
         if os.path.exists(custom_prompt_path):
@@ -485,7 +485,7 @@ You can determine the current date from the message_date field in the current me
                   + FORMATTING_INSTRUCTIONS)
         if tools_enabled:
             prompt += TOOL_INSTRUCTIONS
-            if kindle.available(chat_id):
+            if kindle_enabled:
                 prompt += kindle.INSTRUCTIONS
         prompt += memory.render_for_prompt(chat_id)
         return prompt
@@ -503,7 +503,8 @@ You can determine the current date from the message_date field in the current me
         return "\n".join(lines)
 
     async def _claude_agent_query(self, system_prompt, user_prompt, chat_id=None,
-                                  message_id=None, tools_enabled=True, outbox=None):
+                                  message_id=None, tools_enabled=True, outbox=None,
+                                  kindle_enabled=False):
         """Query Claude using the agent SDK with Perplexity MCP tools.
 
         Files the bot tools produce are appended to `outbox` and sent with the
@@ -527,7 +528,8 @@ You can determine the current date from the message_date field in the current me
         if tools_enabled:
             # Rebuilt per request: chat_id and message_id live in closures, so no
             # tool takes a chat_id and none can be pointed at another chat.
-            mcp_servers["bot"] = bot_tools.create_bot_server(chat_id, message_id, outbox)
+            mcp_servers["bot"] = bot_tools.create_bot_server(
+                chat_id, message_id, outbox, kindle_enabled=kindle_enabled)
             allowed_tools.extend(f"mcp__bot__{name}" for name in bot_tools.TOOL_NAMES)
         # Vestigial but cheap: tools_cli.py can still be run by an operator, and
         # refuses any chat_id that does not match this turn.
@@ -580,7 +582,7 @@ You can determine the current date from the message_date field in the current me
             raise
 
     def prepare_prompt(self, chat_id, message_id, message_text, tools_enabled=True,
-                       from_history=True):
+                       from_history=True, kindle_enabled=False):
         """(system_prompt, user_prompt, context) for one attempt at an answer.
 
         Synchronous on purpose: nothing else runs between reading the history
@@ -597,7 +599,8 @@ You can determine the current date from the message_date field in the current me
         if from_history:
             message_text = context.get(int(message_id), message_text)
         self.logger.info(f'invoking message_text: {message_text}')
-        system_prompt = self.get_system_prompt(chat_id, tools_enabled=tools_enabled)
+        system_prompt = self.get_system_prompt(chat_id, tools_enabled=tools_enabled,
+                                               kindle_enabled=kindle_enabled)
 
         # Build prompt with chat history context
         history_text = self.format_chat_history()
@@ -608,7 +611,7 @@ You can determine the current date from the message_date field in the current me
         return system_prompt, user_prompt, context
 
     async def generate(self, system_prompt, user_prompt, chat_id, message_id,
-                       tools_enabled=True, outbox=None):
+                       tools_enabled=True, outbox=None, kindle_enabled=False):
         """The text to send: the model's answer, or an error message.
 
         Saves nothing: the caller saves the answer it actually sends. Files the
@@ -618,7 +621,7 @@ You can determine the current date from the message_date field in the current me
         try:
             response = await self._claude_agent_query(
                 system_prompt, user_prompt, chat_id=chat_id, message_id=message_id,
-                tools_enabled=tools_enabled, outbox=outbox
+                tools_enabled=tools_enabled, outbox=outbox, kindle_enabled=kindle_enabled
             )
             self.logger.info(f'llm_request response: {response[:200]}...' if len(response) > 200 else f'llm_request response: {response}')
 
@@ -654,7 +657,7 @@ You can determine the current date from the message_date field in the current me
                     )
                 response = await self._claude_agent_query(
                     system_prompt, retry_prompt, chat_id=chat_id, message_id=message_id,
-                    tools_enabled=tools_enabled, outbox=outbox
+                    tools_enabled=tools_enabled, outbox=outbox, kindle_enabled=kindle_enabled
                 )
                 response = TOOL_ARTIFACT_RE.sub('', response).strip()
                 self.logger.info(f'retry response: {response[:200]}')

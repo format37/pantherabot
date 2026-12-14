@@ -66,8 +66,8 @@ input. The image has `resvg_py` and the DejaVu fonts for that (Latin, Cyrillic,
 Georgian).
 
 # kindle books
-In the admin's own chat Janet can send a book to the Kindle: an article, a report,
-study notes, or a file she is given, written as one HTML document. A Kindle server
+Janet can send a book to the Kindle: an article, a report, study notes, homework
+from photos, or a file she is given, written as one HTML document. A Kindle server
 ([mcp-kindle](https://github.com/format37/mcp-kindle)) turns it into an EPUB,
 renders its diagrams (Mermaid, PlantUML, D2, Graphviz) and formulas, draws a
 cover and e-mails the book to the one Kindle it is set up for. The book is built
@@ -80,9 +80,11 @@ Put the server's MCP endpoint and one of its `MCP_TOKENS` in `.env`:
 KINDLE_MCP_URL=https://host/kindle/
 KINDLE_MCP_TOKEN=...
 ```
-Without the URL the bot has no such tool. With it, the tool exists only in the
-private chats of the ids in `data/admins.txt`: the server has one Kindle, and it
-is the admin's.
+Without the URL the bot has no such tool. The server has one Kindle, so who may
+send to it is a list: the Telegram user ids in `data/kindle_users.txt`, one per
+line, or the admins of `data/admins.txt` when there is no such file. The file is
+read on every message, so a change needs no restart. The tool goes by the sender:
+a listed user has it in a private chat and in any group.
 
 # tests
 `tests/` runs the real app with a fake Telegram bot and a fake model: no Docker,

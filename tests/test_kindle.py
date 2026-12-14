@@ -5,7 +5,7 @@ import json
 import httpx
 import pytest
 
-from conftest import ALICE, GROUP, OWNER, Background, message, park, records, wait_until
+from conftest import ALICE, GROUP, GUEST, OWNER, Background, message, park, records, wait_until
 
 import kindle
 
@@ -100,7 +100,13 @@ def fake(env, monkeypatch):
 
 
 def book_tool(env, outbox, chat_id=OWNER):
-    return env.bot_tools.build_tools(chat_id, 1, outbox)['send_to_kindle'].handler
+    return env.bot_tools.build_tools(chat_id, 1, outbox, kindle_enabled=True)['send_to_kindle'].handler
+
+
+def tools_of(env, call):
+    """The tools of an attempt, as panthera builds them for the model."""
+    return env.bot_tools.build_tools(call.chat_id, call.message_id, call.kwargs['outbox'],
+                                     kindle_enabled=call.kwargs['kindle_enabled'])
 
 
 def run(handler, **args):
@@ -109,27 +115,41 @@ def run(handler, **args):
     return result['content'][0]['text'], bool(result.get('is_error')), result['content'][1:]
 
 
-def test_only_the_admins_own_chat_has_the_tool(env, client, monkeypatch):
-    assert 'send_to_kindle' not in env.bot_tools.build_tools(OWNER, 1, [])    # no server set
-    FakeKindle().install(monkeypatch)
-    assert 'send_to_kindle' in env.bot_tools.build_tools(OWNER, 1, [])
-    assert 'send_to_kindle' not in env.bot_tools.build_tools(ALICE, 1, [])
-    assert 'send_to_kindle' not in env.bot_tools.build_tools(GROUP, 1, [])
+def test_the_tool_goes_by_the_sender_in_any_chat(env, client, monkeypatch):
+    def asked(chat_id, sender, expected):
+        message_id = 10 + len(env.llm.calls)
+        text = 'hello' if chat_id > 0 else '/* hello'
+        client.post('/message', json=message(chat_id, message_id, text, sender=sender))
+        call = env.llm.calls[-1]
+        assert call.kwargs.get('kindle_enabled', False) is expected
+        assert ('## Kindle' in call.system_prompt) is expected
+        tools = tools_of(env, call) if call.tools_enabled else {}
+        assert ('send_to_kindle' in tools) is expected
 
-    client.post('/message', json=message(OWNER, 10, 'hello'))
-    client.post('/message', json=message(ALICE, 10, 'hello'))
-    client.post('/message', json=message(GROUP, 10, '/* hello', sender=OWNER))
-    owner, alice, group = env.llm.calls
-    assert '## Kindle' in owner.system_prompt and 'send_to_kindle' in owner.system_prompt
-    assert 'Kindle' not in alice.system_prompt and 'Kindle' not in group.system_prompt
-    assert r'\frac' in owner.system_prompt and r'no \\ line breaks' in owner.system_prompt
+    asked(OWNER, OWNER, False)                          # no Kindle server is set
+    FakeKindle().install(monkeypatch)
+    # No list of users: the admins, wherever they write.
+    asked(OWNER, OWNER, True)
+    asked(GROUP, OWNER, True)                           # 2026-12-14: asked for in a group
+    asked(ALICE, ALICE, False)
+    asked(GROUP, ALICE, False)
+    owner = env.llm.calls[1].system_prompt
+    assert 'send_to_kindle' in owner and r'\frac' in owner and r'no \\ line breaks' in owner
+
+    # A list takes the place of the admins. It grants books, not the tools.
+    (env.path / 'data' / 'kindle_users.txt').write_text(f'{ALICE}\n{GUEST}\n')
+    asked(ALICE, ALICE, True)
+    asked(GROUP, ALICE, True)
+    asked(OWNER, OWNER, False)
+    asked(GROUP, GUEST, False)
+    assert env.llm.calls[-1].tools_enabled is False
 
 
 def test_a_book_is_built_with_the_answer_and_mailed_when_it_is_sent(env, client, fake):
     seen = []
 
     async def script(call):
-        tools = env.bot_tools.build_tools(call.chat_id, call.message_id, call.kwargs['outbox'])
+        tools = tools_of(env, call)
         result = await tools['send_to_kindle'].handler(
             {'title': '  Tides  ', 'html': HTML, 'cover': 'a lighthouse'})
         seen.append((result, fake.tools(), list(env.events)))
@@ -157,7 +177,7 @@ def test_a_book_is_built_with_the_answer_and_mailed_when_it_is_sent(env, client,
 def test_a_discarded_attempt_mails_no_book(env, client, fake):
     async def script(call):
         if call.index == 0:
-            tools = env.bot_tools.build_tools(call.chat_id, call.message_id, call.kwargs['outbox'])
+            tools = tools_of(env, call)
             await tools['send_to_kindle'].handler({'title': 'Tides', 'html': HTML, 'cover': 'c'})
             await park(call)
         return 'What book?'
@@ -269,7 +289,7 @@ def test_a_book_that_is_not_mailed_is_told_in_the_answer(env, client, fake):
     fake.fail['send_book'] = 'EPUB is 30 MB but the outbound mail limit is 24 MB.'
 
     async def script(call):
-        tools = env.bot_tools.build_tools(call.chat_id, call.message_id, call.kwargs['outbox'])
+        tools = tools_of(env, call)
         await tools['send_to_kindle'].handler({'title': 'Tides', 'html': HTML, 'cover': 'c'})
         return 'It is on its way.'
 
@@ -287,8 +307,7 @@ def test_a_book_that_is_not_mailed_is_told_in_the_answer(env, client, fake):
     seen = []
 
     async def script(call):
-        outbox = call.kwargs['outbox']
-        tools = env.bot_tools.build_tools(call.chat_id, call.message_id, outbox)
+        tools = tools_of(env, call)
         await tools['send_to_kindle'].handler({'title': 'Tides', 'html': HTML, 'cover': 'c'})
         kindle.TRANSPORT = httpx.MockTransport(unreachable)     # the server goes away
         seen.append(await tools['send_to_kindle'].handler(

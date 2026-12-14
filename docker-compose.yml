@@ -87,7 +87,8 @@ services:
       # web_search/deep_research call the Perplexity Agent API with the key.
       - PERPLEXITY_API_KEY=${PERPLEXITY_API_KEY:-}
       # send_to_kindle: the Kindle server's MCP endpoint and a token of its
-      # MCP_TOKENS (github.com/format37/mcp-kindle). Empty: no such tool.
+      # MCP_TOKENS (github.com/format37/mcp-kindle). Empty: no such tool. Who
+      # may use it: data/kindle_users.txt.
       - KINDLE_MCP_URL=${KINDLE_MCP_URL:-}
       - KINDLE_MCP_TOKEN=${KINDLE_MCP_TOKEN:-}
       # Lets the head allow view_image/send_file on the Telegram file store.

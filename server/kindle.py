@@ -13,8 +13,11 @@ can still correct the document. `send()` runs when the answer is sent
 (server.send_books): an attempt that is thrown away (edits.py) leaves a
 workspace on the server, which prunes it, and nothing on the Kindle.
 
-The Kindle belongs to the bot's admin: the tool exists only in the private
-chats of data/admins.txt (`available()`), and only with KINDLE_MCP_URL set.
+The server has one Kindle, so who may send to it is a list of Telegram user
+ids: data/kindle_users.txt, or the admins when there is no such file
+(`allowed()`). The tool goes by the sender, in any chat, as every tool does: on
+2026-12-14 the admin asked for a book in a group, and the rule of that
+morning, the admin's private chat only, left Janet with no such tool there.
 """
 import asyncio
 import json
@@ -44,20 +47,24 @@ PREVIEW_PAGES = '1-10'
 # (panthera.SDK_MAX_BUFFER_BYTES): this much is a line of about 4 MB. A page is
 # a grayscale JPEG of 25..100 KB.
 MAX_PAGES_BASE64 = 2_000_000
-MAX_HTML_CHARS = 2_000_000
+# Room for pictures: a photo from the chat goes into a book as a data: URI.
+MAX_HTML_CHARS = 8_000_000
+USERS_FILE = 'data/kindle_users.txt'
 NOTES = 'Janet (Telegram bot)'
 
 # For tests: an httpx transport that stands in for the server.
 TRANSPORT = None
 
-# Appended to the system prompt in the chats that have the tool.
+# Appended to the system prompt of the answers that have the tool.
 INSTRUCTIONS = """
 
 ## Kindle
-send_to_kindle makes a book of an HTML document and e-mails it to the Kindle of this
-chat's owner. Use it when the user asks to send something to the Kindle (на киндл, в
-читалку) or asks for a book for it: an article, a report, study notes, a summary of this
-chat. Write the whole document yourself, in the language the user reads:
+send_to_kindle makes a book of an HTML document and e-mails it to the Kindle: the one
+device this bot is connected to, its owner's. Use it when the user asks to send something
+to the Kindle (на киндл, в читалку) or asks for a book for it: an article, a report, study
+notes, homework, a summary of this chat. A PDF is not a substitute: a request for the
+Kindle is a call of this tool. Write the whole document yourself, in the language the
+user reads:
 - One HTML document. Every <h1> starts a chapter; what comes before the first one becomes
   a Preface. Style with style="..." attributes only: <style>, <script> and external
   images are dropped. Tables (8 columns at most), <figure>, <blockquote>, <dl>, <sup>,
@@ -75,7 +82,10 @@ chat. Write the whole document yourself, in the language the user reads:
   never by colour alone.
 - title is 2-3 words with no date. cover describes the picture on the cover; it has no
   text on it.
-- Pictures from the chat cannot be put into a book.
+- Retype what a photo shows as text, tables and formulas: that reads best on e-ink. A
+  picture that must stay a picture (a drawing, a figure of a problem) goes in as a data:
+  URI: in the sandbox make it grayscale, at most 1200 px a side, a JPEG, and write the HTML
+  file there with <img src="data:image/jpeg;base64,..." alt="...">; then pass path.
 For a long book write the HTML to a file in the working directory with run_command (in
 parts, if needed) and pass path instead of html.
 The tool builds the book and returns a report with lint findings and the first pages as
@@ -104,15 +114,20 @@ def enabled():
     return bool(os.environ.get('KINDLE_MCP_URL', '').strip())
 
 
-def available(chat_id):
-    """Whether this chat has the tool: the server is set, and the chat is an admin's own."""
-    if not enabled():
-        return False
-    try:
-        with open('data/admins.txt') as f:
-            return str(chat_id) in f.read().split()
-    except OSError:
-        return False
+def users():
+    """The Telegram user ids that may send books: USERS_FILE, or else the admins."""
+    for path in (USERS_FILE, 'data/admins.txt'):
+        try:
+            with open(path) as f:
+                return set(f.read().split())
+        except OSError:
+            continue
+    return set()
+
+
+def allowed(user_id):
+    """Whether this sender may send books to the Kindle: the server is set, and they are listed."""
+    return enabled() and user_id is not None and str(user_id) in users()
 
 
 class Session:

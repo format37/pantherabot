@@ -141,6 +141,11 @@ def is_authorized_sender(message):
     return str(message['from']['id']) in load_authorized_users()
 
 
+def may_send_books(message):
+    """True when this sender may send books to the Kindle (kindle.allowed), in any chat."""
+    return is_authorized_sender(message) and kindle.allowed(message['from']['id'])
+
+
 def parse_command(text):
     """Split '/cmd@bot rest of line' into ('/cmd', 'rest of line')."""
     if not text.startswith('/'):
@@ -385,24 +390,25 @@ def deliver(chat_id, reply_to, answer, outbox, filename):
 
 
 async def call_llm_response(chat_id, message_id, message_text, reply, tools_enabled=True,
-                            from_history=True, sender=None, date=None):
+                            from_history=True, sender=None, date=None, kindle_enabled=False):
     """Answer a message, regenerating while the history it was given is edited.
 
     See edits.py. Each attempt reads the history and generates; files its
     tools produce wait in the attempt's outbox. Only the attempt that passes
     the pre-send check is saved and sent. `sender` and `date` are the
     message's: files Telegram delivers apart from it restart the answer too.
+    `kindle_enabled`: its sender may send books to the Kindle.
     """
     async def attempt(generation):
         system_prompt, user_prompt, context = panthera.prepare_prompt(
             chat_id, message_id, message_text, tools_enabled=tools_enabled,
-            from_history=from_history,
+            from_history=from_history, kindle_enabled=kindle_enabled,
         )
         generation.context = set(context)
         outbox = []
         answer = await panthera.generate(
             system_prompt, user_prompt, chat_id, message_id,
-            tools_enabled=tools_enabled, outbox=outbox,
+            tools_enabled=tools_enabled, outbox=outbox, kindle_enabled=kindle_enabled,
         )
         return answer, outbox
 
@@ -452,9 +458,9 @@ def reset_reply(chat_id):
             f'Effort: {tools_cli.get_effort(chat_id)}')
 
 
-def kindle_help(chat_id):
-    """The /help line on Kindle books (MarkdownV2), in the chats that have the tool."""
-    if not kindle.available(chat_id):
+def kindle_help(message):
+    """The /help line on Kindle books (MarkdownV2), for the senders who have the tool."""
+    if not may_send_books(message):
         return ''
     return '• Books for the Kindle: ask me to send an article, a report or notes to it\n'
 
@@ -516,8 +522,11 @@ async def research_done(job):
         'type': 'HumanMessage', 'text': record_text, 'images': [],
         'message_id': None, 'research_for': message_id, 'raw_text': text,
     })
+    # No sender's message is behind this answer. In a private chat the chat is
+    # the user; a group's id is in no list of users, so no books from there.
     answer_in_background(chat_id, message_id, record_text, True,
-                         tools_enabled=True, from_history=False)
+                         tools_enabled=True, from_history=False,
+                         kindle_enabled=kindle.allowed(chat_id))
 
 
 research.on_done = research_done
@@ -623,6 +632,7 @@ async def flush_media_group(media_group_id: str):
     if should_answer(original_message, chat_type, prefixed):
         answer_in_background(chat_id, message_id, message_text, True,
                              tools_enabled=tools_enabled,
+                             kindle_enabled=may_send_books(original_message),
                              sender=original_message['from']['id'],
                              date=original_message['date'])
 
@@ -768,7 +778,7 @@ async def call_message(request: Request, authorization: str = Header(None)):
 • Image understanding & analysis
 • Python code execution
 • Math formula rendering
-""" + kindle_help(message['chat']['id']) + """
+""" + kindle_help(message) + """
 """ + model_help(message['chat']['id']) + """
 
 *Memory & Context*
@@ -967,6 +977,7 @@ Commands:
     if should_answer(message, message['chat']['type'], text.startswith(('/*', '/.'))):
         answer_in_background(chat_id, message["message_id"], message_text, True,
                              tools_enabled=tools_enabled,
+                             kindle_enabled=may_send_books(message),
                              sender=message['from']['id'], date=message['date'])
         
     return JSONResponse(content={
