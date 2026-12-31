@@ -1,5 +1,5 @@
 services:
-  # The head: FastAPI, the Claude CLI, and every secret. It has no shell tool —
+  # The head: FastAPI, the calls to the model, and every secret. It has no shell tool —
   # the model's only way to run code is the sandbox service below.
   server:
     container_name: panthera_gptaidbot
@@ -12,15 +12,6 @@ services:
       # - /etc/timezone:/etc/timezone:ro
       - ./data:/server/data
       - ./config.json:/server/config.json:ro
-      # The bot's OWN Claude config dir, never the host user's ~/.claude: that
-      # one holds the human's credentials and a settings.json whose hooks run on
-      # the host. Create and log in first (as the host user, NOT root):
-      #   mkdir -p ~/.claude-bot
-      #   CLAUDE_CONFIG_DIR=~/.claude-bot claude auth login
-      # Docker would otherwise create it root-owned and the CLI could not write.
-      # CLAUDE_HOME must be set (in .env or by compose.sh) — never use `~` here:
-      # under plain sudo, ~ expands to /root and silently mounts wrong state.
-      - ${CLAUDE_HOME:?set CLAUDE_HOME in .env or deploy via compose.sh}/.claude-bot:/home/appuser/.claude-bot
       # Unix socket to the sandbox. It is the whole channel between the two
       # containers, which is why the sandbox needs no network stack.
       - ./run:/run/sandbox
@@ -43,10 +34,8 @@ services:
     security_opt:
       - no-new-privileges:true
     # Nothing writes to the image any more now that the model's code runs in the
-    # sandbox: the head only writes to ./data and its Claude config dir, both
-    # mounts. What is left is scratch — the CLI unpacks a Bun native module and
-    # its sockets into /tmp, and logs each MCP server under ~/.cache — so those
-    # two get tmpfs and everything else is read-only.
+    # sandbox: the head only writes to ./data, a mount. What is left is scratch —
+    # /tmp and ~/.cache — so those two get tmpfs and everything else is read-only.
     read_only: true
     tmpfs:
       - /tmp:size=256m,mode=1777
@@ -62,15 +51,8 @@ services:
       # a corrupt history file.
       - MPLCONFIGDIR=/tmp/mpl
       - TIKTOKEN_CACHE_DIR=/server/data/.tiktoken-cache
-      # Keeps credentials, settings and session transcripts inside the mount
-      # above; the CLI also puts its .claude.json there when this is set.
-      - CLAUDE_CONFIG_DIR=/home/appuser/.claude-bot
-      # Long-lived subscription token from `claude setup-token` (valid about a
-      # year). It takes precedence over .credentials.json in the config dir,
-      # whose refresh token the CLI lets expire after roughly a week of use and
-      # then wipes ("OAuth session expired and could not be refreshed",
-      # 2026-09-10 outage). Empty means unset: the CLI ignores it.
-      - CLAUDE_CODE_OAUTH_TOKEN=${CLAUDE_CODE_OAUTH_TOKEN:-}
+      # The model (llm.py): an API key of platform.openai.com, billed per token.
+      - OPENAI_API_KEY=${OPENAI_API_KEY:?set OPENAI_API_KEY in .env}
       - WOLFRAM_ALPHA_APPID=${WOLFRAM_ALPHA_APPID}
       - GEMINI_API_KEY=${GEMINI_API_KEY}
       # Vertex AI for the image tool: a service-account key file base64-encoded

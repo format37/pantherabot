@@ -16,6 +16,7 @@ COPY panthera.py /server
 COPY server.py /server
 COPY tools_cli.py /server
 COPY memory.py /server
+COPY llm.py /server
 COPY bot_tools.py /server
 COPY edits.py /server
 COPY research.py /server

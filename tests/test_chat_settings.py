@@ -1,7 +1,5 @@
 """Model and effort per chat: set by tools, read by every later answer and by /reset."""
 import asyncio
-import sys
-from pathlib import Path
 
 from conftest import ALICE, OWNER, message
 
@@ -37,66 +35,49 @@ def test_the_model_is_switched_in_this_chat_only(env):
     default = env.tools_cli.primary_model()
     assert env.tools_cli.get_model(ALICE) == default
     set_effort(env, ALICE, 'low')
-    text = set_model(env, ALICE, 'claude-haiku-5-5')['content'][0]['text']
-    assert text == (f'Model in this chat: claude-haiku-5-5 (was {default}), from the next '
+    text = set_model(env, ALICE, 'gpt-6-luna')['content'][0]['text']
+    assert text == (f'Model in this chat: gpt-6-luna (was {default}), from the next '
                     f'message on; this reply still runs on {default}. Effort: low.')
-    assert env.tools_cli.get_model(ALICE) == 'claude-haiku-5-5'
+    assert env.tools_cli.get_model(ALICE) == 'gpt-6-luna'
     assert env.tools_cli.get_model(OWNER) == default
     prompt = env.server.panthera.get_system_prompt(str(ALICE))
-    assert 'you run on claude-haiku-5-5 at effort low.' in prompt
+    assert 'you run on gpt-6-luna at effort low.' in prompt
 
 
 def test_an_unknown_model_is_refused(env):
-    assert set_model(env, ALICE, 'claude-sonnet-4')['is_error']
+    assert set_model(env, ALICE, 'gpt-4o')['is_error']
     assert env.tools_cli.get_model(ALICE) == env.tools_cli.primary_model()
 
 
 def test_reset_names_the_bot_model_and_effort(env, client, monkeypatch):
     monkeypatch.setenv('BOT_USERNAME', 'janet_bot')
     set_effort(env, ALICE, 'low')
-    set_model(env, ALICE, 'claude-opus-5-5')
+    set_model(env, ALICE, 'gpt-6.2-sol')
     body = client.raw.post('/message', json=message(ALICE, 5, '/reset')).json()['body']
     assert body == ('Chat messages memory has been cleaned.\n'
                     'Bot: Janet (@janet_bot)\n'
-                    'Model: claude-opus-5-5\n'
+                    'Model: gpt-6.2-sol\n'
                     'Effort: low')
     # Both outlive /reset, as the memory and the custom prompt do.
     assert env.tools_cli.get_effort(ALICE) == 'low'
-    assert env.tools_cli.get_model(ALICE) == 'claude-opus-5-5'
+    assert env.tools_cli.get_model(ALICE) == 'gpt-6.2-sol'
 
 
-def test_the_cli_gets_the_chats_model_and_effort(env, client, monkeypatch, tmp_path):
-    """Through the real SDK: the next answer runs with this chat's --model and --effort."""
-    from claude_agent_sdk._internal.transport import subprocess_cli
-
-    state = tmp_path / 'fake-cli'
-    state.mkdir()
-    argv = tmp_path / 'argv'
-    wrapper = tmp_path / 'claude'
-    wrapper.write_text(f'#!/bin/sh\necho "$@" >> {argv}\n'
-                       f'exec {sys.executable} {Path(__file__).with_name("fake_claude.py")} "$@"\n')
-    wrapper.chmod(0o755)
-    monkeypatch.setenv('FAKE_CLAUDE_DIR', str(state))
-    monkeypatch.setenv('FAKE_CLAUDE_IMAGE_BASE64', '4')     # answer at once, no hanging run
-    monkeypatch.setenv('CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK', '1')
-    monkeypatch.setattr(subprocess_cli.SubprocessCLITransport, '_find_cli', lambda self: str(wrapper))
-    monkeypatch.delattr(env.server.panthera, '_claude_agent_query')   # the real one
-
+def test_the_api_gets_the_chats_model_and_effort(env, client, openai_api):
     set_effort(env, ALICE, 'xhigh')
-    set_model(env, ALICE, 'claude-sonnet-5-5')
+    set_model(env, ALICE, 'gpt-6.2-sol')
     client.post('/message', json=message(ALICE, 10, 'think hard'))
-
-    runs = [line for line in argv.read_text().splitlines() if '--effort' in line]
-    assert runs and '--effort xhigh' in runs[-1] and '--model claude-sonnet-5-5' in runs[-1]
+    request, = openai_api.requests
+    assert request['model'] == 'gpt-6.2-sol' and request['reasoning'] == {'effort': 'xhigh'}
 
 
 def test_help_lists_the_models_and_efforts(env, client):
-    set_model(env, ALICE, 'claude-opus-5-5')
+    set_model(env, ALICE, 'gpt-6.2-sol')
     client.raw.post('/message', json=message(ALICE, 6, '/help'))
     text = [e['text'] for e in env.events if e['kind'] == 'message'][-1]
     # MarkdownV2: every - . ( ) outside markup is escaped.
-    assert '*Model & Effort*\n• This chat: claude\\-opus\\-5\\-5, effort high\n' in text
+    assert '*Model & Effort*\n• This chat: gpt\\-6\\.2\\-sol, effort high\n' in text
     for model in env.tools_cli.MODELS:
-        assert model.replace('-', '\\-') in text
-    assert 'Haiku 5\\.5: fastest for quick answers \\(claude\\-haiku\\-5\\-5\\)' in text
+        assert model.replace('-', '\\-').replace('.', '\\.') in text
+    assert 'GPT\\-6\\.2 Sol: for everyday tasks' in text
     assert 'low, medium, high, xhigh, max \\(default high\\)' in text

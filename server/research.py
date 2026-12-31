@@ -12,7 +12,7 @@ Nobody has to ask.
 
 Both return the model's text and the sources as a compact text, never the raw
 API response: the raw JSON of a deep research report (search result
-snippets) was larger than what the CLI hands the model as a tool result.
+snippets) is far more than the model needs, and it pays for every token.
 """
 import asyncio
 import logging

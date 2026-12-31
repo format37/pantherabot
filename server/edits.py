@@ -28,12 +28,9 @@ being answered and stamped by Telegram within ATTACHMENT_SECONDS of it,
 belongs to that request: the running attempt is cancelled and the next one
 reads it in the history. It starts no answer of its own.
 
-Cancelling an attempt ends its Claude CLI: the SDK closes the CLI's stdin,
-gives it 5 s, then SIGTERM (measured 2026-09-16 with CLI 2.1.259, which does not
-exit on EOF mid-turn), so a restart comes about 5 s after the edit. The next
-attempt waits for that rather than run a second 230 MB CLI next to it. A Gemini
-call already in a worker thread cannot be stopped; its result is dropped with
-the attempt's outbox.
+Cancelling an attempt closes its request to the model at once. A Gemini call
+already in a worker thread cannot be stopped; its result is dropped with the
+attempt's outbox.
 
 At most MAX_CONCURRENT_ANSWERS answers are generated at once. The relay's two
 worker threads used to be the only limit; it now runs more of them so that
@@ -56,8 +53,8 @@ MAX_REGENERATIONS = 3
 # send were 0..1 s apart; the rest is room for a slow upload, and for a photo
 # sent by hand right after its question.
 ATTACHMENT_SECONDS = 20
-# Each answer runs a Claude CLI of about 230 MB, and the production host has no
-# swap. Two is what the relay allowed before it got more threads.
+# Each answer may hold an outbox of 64 MB and its images in memory, on a small
+# host. Two is what the relay allowed before it got more threads.
 MAX_CONCURRENT_ANSWERS = 2
 
 # chat_id (str) -> the generations running in that chat
@@ -157,7 +154,7 @@ class Generation:
         self.task = asyncio.get_running_loop().create_task(attempt(self))
         try:
             # Awaiting the task itself also waits for a cancelled attempt to
-            # shut its CLI down.
+            # close its connections.
             return await self.task
         except asyncio.CancelledError:
             if (self.cancel_requested and self.task.cancelled()

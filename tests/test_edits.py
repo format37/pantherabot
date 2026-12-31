@@ -441,35 +441,19 @@ def test_answers_run_at_most_two_at_a_time(env, client):
     assert len(env.events) == 3
 
 
-FAKE_CLI = Path(__file__).with_name('fake_claude.py')
-
-
-def test_cancelling_an_attempt_ends_its_cli(env, client, monkeypatch, tmp_path):
-    """P7, through the real SDK: the cancelled attempt's CLI process is gone."""
-    from claude_agent_sdk._internal.transport import subprocess_cli
-
-    state = tmp_path / 'fake-cli'
-    state.mkdir()
-    wrapper = tmp_path / 'claude'
-    wrapper.write_text(f'#!/bin/sh\nexec {sys.executable} {FAKE_CLI} "$@"\n')
-    wrapper.chmod(0o755)
-    monkeypatch.setenv('FAKE_CLAUDE_DIR', str(state))
-    monkeypatch.setenv('CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK', '1')
-    monkeypatch.setattr(subprocess_cli.SubprocessCLITransport, '_find_cli', lambda self: str(wrapper))
-    monkeypatch.delattr(env.server.panthera, '_claude_agent_query')   # the real one
-
+def test_cancelling_an_attempt_ends_its_request(env, client, openai_api):
+    """P7, through the real client: the cancelled attempt's connection is closed."""
+    openai_api.script = ['hang']
     asking = Background(client, '/message', message(ALICE, 10, 'slow question'))
-    assert wait_until(lambda: (state / '00.pid').exists(), timeout=15)
-    pid = int((state / '00.pid').read_text())
-    time.sleep(0.5)
+    assert wait_until(lambda: openai_api.requests, timeout=15)
     t0 = time.monotonic()
     client.post('/edited_message', json=edit(ALICE, 10, 'slow question, edited'))
     asking.join(timeout=60)
 
-    assert not Path(f'/proc/{pid}').exists() or Path(f'/proc/{pid}/stat').read_text().split(') ')[1][0] == 'Z'
-    assert (state / 'answered').exists()
-    assert [e['text'] for e in sent(env, ALICE)] == ['hello from the fake CLI']
-    assert time.monotonic() - t0 < 30
+    assert openai_api.hung_up.wait(5)
+    assert [e['text'] for e in sent(env, ALICE)] == ['hello from the fake API']
+    assert 'slow question, edited' in openai_api.requests[1]['input'][1]['content']
+    assert time.monotonic() - t0 < 5
 
 
 def test_message_returns_before_the_answer(env, client):

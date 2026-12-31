@@ -7,15 +7,9 @@ from datetime import datetime
 from pathlib import Path
 import tiktoken
 
-from claude_agent_sdk import (
-    query as claude_query,
-    ClaudeAgentOptions,
-    AssistantMessage,
-    TextBlock,
-)
-
 import bot_tools
 import kindle
+import llm
 import memory
 import tools_cli
 
@@ -29,13 +23,6 @@ with open('config.json') as config_file:
 # from its own history (2026-08-30 incident). `\w+_\w+` catches the bare MCP tool
 # names the model also uses, e.g. "[perplexity_sonar_pro]" (seen 2026-09-03).
 TOOL_ARTIFACT_RE = re.compile(r'^\s*(?:\[(?:Bash|Read|mcp__\w+|\w+_\w+)\]\s*)+')
-
-# The longest line the SDK reads from the CLI. A tool result arrives as one line
-# of JSON, with an image in it twice, and the default of 1 MB ended the answer
-# to a 930 KB photo, whose line was 1.33 MB (2026-10-06). bot_tools.view_image
-# now keeps its images under the default; this is the margin for that and for
-# every other tool. It is a limit, not an allocation.
-SDK_MAX_BUFFER_BYTES = 16 * 1024 * 1024
 
 
 def record_message_id(path, record):
@@ -87,7 +74,7 @@ For example: $ax^2 + bx + c = 0$ and $$x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}
 TOOL_INSTRUCTIONS = """
 
 ## Tools
-Everything you can do beyond talking is an MCP tool — invoke it. Writing a tool
+Everything you can do beyond talking is a tool — invoke it. Writing a tool
 name as text does nothing. You have no shell and no file access of your own; the
 tools are the only way out of this process.
 
@@ -132,8 +119,8 @@ notes appear under "## Memory" in your instructions on every request; prefer the
 older conversation history.
 
 ## Model and effort
-When the user asks to switch the model (Opus 5.5, Fable 5.2, Fable 5.1, Sonnet 5.5,
-Haiku 5.5), call set_model. When they ask you to think harder or faster, or name an
+When the user asks to switch the model (GPT-6.3 Astra, GPT-6.2 Sol, GPT-6 Luna), call
+set_model. When they ask you to think harder or faster, or name an
 effort level (low, medium, high, xhigh, max), call set_effort. Both apply from the next
 message on, in this chat only; reply with the model and the effort the tool reports.
 
@@ -502,84 +489,28 @@ You can determine the current date from the message_date field in the current me
                 lines.append(f"[Assistant]: {msg['content']}")
         return "\n".join(lines)
 
-    async def _claude_agent_query(self, system_prompt, user_prompt, chat_id=None,
-                                  message_id=None, tools_enabled=True, outbox=None,
-                                  kindle_enabled=False):
-        """Query Claude using the agent SDK with Perplexity MCP tools.
+    async def _query_model(self, system_prompt, user_prompt, chat_id=None,
+                           message_id=None, tools_enabled=True, outbox=None,
+                           kindle_enabled=False):
+        """One answer of the model (llm.py), on this chat's model and effort.
 
-        Files the bot tools produce are appended to `outbox` and sent with the
-        answer.
+        The model has no built-in tools: everything it can do is a function of
+        bot_tools, which keeps the secrets here and sends code to the sandbox
+        container. A non-authorized sender in a granted group gets none at all.
+        Files the tools produce are appended to `outbox` and sent with the answer.
         """
-        self.logger.info(f"Sending query to Claude agent SDK (tools_enabled={tools_enabled})...")
-
-        stderr_lines = []
-
-        def _stderr_callback(line: str) -> None:
-            stderr_lines.append(line)
-            self.logger.info(f"Claude CLI stderr: {line}")
-
-        # No built-in tools at all (`tools=[]` -> `--tools ""`): no Bash, no Read,
-        # no Write. Everything the model can do is an in-process MCP tool in
-        # bot_tools, which keeps the secrets here and sends code to the sandbox
-        # container. A non-authorized sender in a granted group gets no tools and
-        # no MCP servers either.
-        allowed_tools = []
-        mcp_servers = {}
-        if tools_enabled:
-            # Rebuilt per request: chat_id and message_id live in closures, so no
-            # tool takes a chat_id and none can be pointed at another chat.
-            mcp_servers["bot"] = bot_tools.create_bot_server(
-                chat_id, message_id, outbox, kindle_enabled=kindle_enabled)
-            allowed_tools.extend(f"mcp__bot__{name}" for name in bot_tools.TOOL_NAMES)
-        # Vestigial but cheap: tools_cli.py can still be run by an operator, and
-        # refuses any chat_id that does not match this turn.
-        tool_env = {}
-        if chat_id is not None:
-            tool_env["PANTHERA_CHAT_ID"] = str(chat_id)
-
-        options = ClaudeAgentOptions(
-            system_prompt=system_prompt,
-            # Per chat (the set_model tool); config.json's primary_model by default.
-            model=tools_cli.get_model(chat_id) if chat_id is not None else self.config['model'],
-            max_turns=10,
-            tools=[],
-            allowed_tools=allowed_tools,
-            mcp_servers=mcp_servers,
-            # Only the MCP servers passed above; ignore any .mcp.json the bot
-            # could write into its own working directory.
-            strict_mcp_config=True,
-            # No settings.json from anywhere: a hook written into the config dir
-            # by a chat user must never be honoured by the next query.
-            # (`[]` -> `--setting-sources=`; only `None` broke older SDKs.)
-            setting_sources=[],
-            # Per chat (the set_effort tool); thinking is always on and fixed
-            # budgets are rejected.
+        self.logger.info(f"Sending query to the model (tools_enabled={tools_enabled})...")
+        # Rebuilt per request: chat_id and message_id live in closures, so no
+        # tool takes a chat_id and none can be pointed at another chat.
+        tools = bot_tools.build_tools(
+            chat_id, message_id, outbox, kindle_enabled=kindle_enabled) if tools_enabled else {}
+        return await llm.answer(
+            system_prompt, user_prompt,
+            # Per chat (the set_model and set_effort tools).
+            model=tools_cli.get_model(chat_id) if chat_id is not None else tools_cli.primary_model(),
             effort=tools_cli.get_effort(chat_id) if chat_id is not None else tools_cli.DEFAULT_EFFORT,
-            max_buffer_size=SDK_MAX_BUFFER_BYTES,
-            env=tool_env,
-            stderr=_stderr_callback,
+            tools=tools,
         )
-
-        prompt_arg = user_prompt
-
-        result_text = ""
-        try:
-            async for message in claude_query(prompt=prompt_arg, options=options):
-                self.logger.info(f"SDK message type: {type(message).__name__}")
-                if isinstance(message, AssistantMessage):
-                    for block in message.content:
-                        if isinstance(block, TextBlock):
-                            result_text += block.text
-
-            return result_text.strip()
-        except Exception as e:
-            if result_text.strip():
-                self.logger.warning(f"CLI exited non-zero after successful response, returning result. Error: {e}")
-                return result_text.strip()
-            stderr_text = "\n".join(stderr_lines[-10:]) if stderr_lines else "no stderr captured"
-            self.logger.error(f"Claude CLI failed. stderr:\n{stderr_text}")
-            self.logger.error(f"Exception type: {type(e).__name__}, details: {e}")
-            raise
 
     def prepare_prompt(self, chat_id, message_id, message_text, tools_enabled=True,
                        from_history=True, kindle_enabled=False):
@@ -619,7 +550,7 @@ You can determine the current date from the message_date field in the current me
         through (only Exception is caught).
         """
         try:
-            response = await self._claude_agent_query(
+            response = await self._query_model(
                 system_prompt, user_prompt, chat_id=chat_id, message_id=message_id,
                 tools_enabled=tools_enabled, outbox=outbox, kindle_enabled=kindle_enabled
             )
@@ -655,7 +586,7 @@ You can determine the current date from the message_date field in the current me
                         '\n\nReminder: you have no tools in this conversation. '
                         'Answer directly, in plain text.'
                     )
-                response = await self._claude_agent_query(
+                response = await self._query_model(
                     system_prompt, retry_prompt, chat_id=chat_id, message_id=message_id,
                     tools_enabled=tools_enabled, outbox=outbox, kindle_enabled=kindle_enabled
                 )

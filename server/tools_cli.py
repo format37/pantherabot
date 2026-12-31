@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-CLI interface for bot tools, callable from Claude agent via Bash.
+Implementations behind the bot's tools, and a CLI to run them by hand.
 
 Usage:
     python3 /server/tools_cli.py <tool_name> '<json_args>'
@@ -11,10 +11,9 @@ Examples:
     python3 /server/tools_cli.py generate_image '{"prompt": "a cat", "chat_id": 123, "message_id": 456}'
     python3 /server/tools_cli.py remember '{"chat_id": 123, "note": "prefers short replies"}'
 
-Every tool that takes a chat_id is pinned to the conversation the request came
-from: panthera.py exports PANTHERA_CHAT_ID into the CLI environment and
-check_chat_id() below refuses anything else, so a prompt injection cannot write
-another chat's memory, prompt or images.
+The model never names a chat: bot_tools.py passes the chat_id of the request. To
+pin a run by hand to one chat, set PANTHERA_CHAT_ID; check_chat_id() then
+refuses any other.
 """
 import sys
 import json
@@ -45,11 +44,7 @@ bot = telebot.TeleBot(config['TOKEN'])
 
 
 def check_chat_id(chat_id):
-    """Refuse a chat_id that is not the one this turn belongs to.
-
-    PANTHERA_CHAT_ID is set by panthera.py for every model turn. It is absent
-    when an operator runs a tool by hand, and then no restriction applies.
-    """
+    """The chat_id as text; refused if PANTHERA_CHAT_ID is set to another one."""
     given = str(chat_id).strip()
     expected = os.environ.get('PANTHERA_CHAT_ID', '').strip()
     if expected and given != expected:
@@ -487,26 +482,23 @@ async def reset_system_prompt(chat_id):
     return "System prompt reset: ok"
 
 
-# Models a chat can switch to (the set_model tool), and what each is for.
-# All five run on the CLI of sdk 0.2.184 (2.1.327, checked 2026-11-18).
-# Fable 5.2 needs CLI 2.1.290 or newer: sdk 0.2.159 (2.1.281) answers it with
-# an API error 400, so do not lower the pin in requirements.txt below that.
+# Models a chat can switch to (the set_model tool), and what each is for: the
+# three OpenAI recommends (2026-12-31). Prices are per 1M input / output tokens.
 MODELS = {
-    'claude-opus-5-5': 'Opus 5.5: for complex work and everyday tasks',
-    'claude-fable-5-2': 'Fable 5.2: the newest and most capable, for your toughest challenges',
-    'claude-fable-5-1': 'Fable 5.1: the previous Fable',
-    'claude-sonnet-5-5': 'Sonnet 5.5: most efficient for simpler tasks',
-    'claude-haiku-5-5': 'Haiku 5.5: fastest for quick answers',
+    'gpt-6.3-astra': 'GPT-6.3 Astra: the most capable, for your toughest challenges ($8 / $40)',
+    'gpt-6.2-sol': 'GPT-6.2 Sol: for everyday tasks, a quarter of the price ($2 / $10)',
+    'gpt-6-luna': 'GPT-6 Luna: for quick, simple answers, nearly free ($0.10 / $0.50)',
 }
-# Effort levels the CLI takes (`--effort`); every model above runs all five
-# (Fable 5.2 checked at each, 2026-11-18).
+DEFAULT_MODEL = 'gpt-6.3-astra'
+# Reasoning efforts; every model above takes all five.
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 DEFAULT_EFFORT = 'high'
 
 
 def primary_model():
-    """The default model: `primary_model` in config.json."""
-    return config.get('primary_model', 'claude-fable-5-1')
+    """The default model: `primary_model` in config.json, if it is one of MODELS."""
+    model = config.get('primary_model')
+    return model if model in MODELS else DEFAULT_MODEL
 
 
 def _chat_setting(kind, chat_id, allowed):

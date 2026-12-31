@@ -8,5 +8,5 @@ tiktoken==0.11.0
 pydantic==2.14.4
 google-genai==3.9.0
 httpx==0.28.1
-claude-agent-sdk==0.2.184
+openai==3.77.0
 resvg-py==0.5.0

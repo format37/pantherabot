@@ -1,6 +1,6 @@
 """Test harness: the real FastAPI app with a fake Telegram bot and a fake LLM.
 
-No Docker, no Telegram, no Claude. The server modules open cwd-relative files
+No Docker, no Telegram, no OpenAI. The server modules open cwd-relative files
 (config.json, data/...) when imported and on every request, so each test runs
 in its own temp directory seeded with copies of the tracked ones.
 
@@ -19,6 +19,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+from fake_openai import FakeOpenAI
 
 REPO = Path(__file__).resolve().parents[1]
 SERVER = REPO / 'server'
@@ -110,7 +112,7 @@ class FakeBot:
 
 
 class FakeLLM:
-    """Stands in for Panthera._claude_agent_query.
+    """Stands in for Panthera._query_model.
 
     `script(call)` decides what an attempt does; by default it answers at once.
     Each call is recorded with its prompt as it starts (`wait_for_calls`), and a
@@ -172,7 +174,7 @@ def env(tmp_path, monkeypatch):
     llm = FakeLLM()
     monkeypatch.setattr(server_module, 'bot', bot)
     monkeypatch.setattr(tools_cli, 'bot', bot)
-    monkeypatch.setattr(server_module.panthera, '_claude_agent_query', llm)
+    monkeypatch.setattr(server_module.panthera, '_query_model', llm)
     monkeypatch.setitem(server_module.panthera.config, 'token_limit', 50000)
     work = tmp_path / 'work'
     work.mkdir()
@@ -189,6 +191,17 @@ def env(tmp_path, monkeypatch):
         events=events, bot=bot, llm=llm, path=tmp_path, work=work,
     )
     assert wait_until(lambda: not edits._running, timeout=15), f'generations left running: {edits._running}'
+
+
+@pytest.fixture
+def openai_api(env, monkeypatch):
+    """The real model call, with the real OpenAI client, against a fake API."""
+    fake = FakeOpenAI()
+    monkeypatch.setenv('OPENAI_BASE_URL', fake.url)
+    monkeypatch.setenv('OPENAI_API_KEY', 'test-key')
+    monkeypatch.delattr(env.server.panthera, '_query_model')      # the real one
+    yield fake
+    fake.close()
 
 
 class AnsweringClient:

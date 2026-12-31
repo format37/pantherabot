@@ -1,5 +1,5 @@
 {
     "TOKEN": "TELEGRAM-BOT-TOKEN",
-    "primary_model": "claude-fable-5-1",
+    "primary_model": "gpt-6.3-astra",
     "token_limit": 50000
 }

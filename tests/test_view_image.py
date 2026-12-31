@@ -1,25 +1,12 @@
-"""view_image hands the model an image it can use, in a tool result that fits.
-
-On 2026-10-06 a 930 KB photo ended an answer. The CLI scaled it to 2000 px and
-500 KB, and passed it on as one line of JSON that held it twice as base64:
-1.33 MB, over the SDK's buffer of 1 MB.
-"""
+"""view_image hands the model an image it can use, within the limits on pixels and bytes."""
 import asyncio
 import base64
 import io
-import sys
 import threading
-from pathlib import Path
 
 from PIL import Image
 
-from conftest import ALICE, message
-
-SDK_DEFAULT_LINE = 1024 * 1024
-# The line of 2026-10-06, as measured: 1 332 974 bytes around two copies of an
-# image of 666 248 base64 characters.
-LINE_IMAGE_BASE64 = 666_248
-LINE_ENVELOPE = 1_332_974 - 2 * LINE_IMAGE_BASE64
+from conftest import ALICE
 
 
 def photo(width, height, sigma=20, quality=90, **save):
@@ -58,11 +45,10 @@ def shown(result):
 
 
 def fits(env, result):
-    """The result is within the byte budget, and its line within the SDK's default."""
+    """The result is within the pixel and the byte budget."""
     data, mime, im, _ = shown(result)
     assert mime == 'image/jpeg' and im.format == 'JPEG'
     assert len(data) <= env.bot_tools.VIEW_MAX_BYTES
-    assert 2 * len(result['content'][0]['data']) + 10 * LINE_ENVELOPE < SDK_DEFAULT_LINE
     assert max(im.size) <= env.bot_tools.VIEW_MAX_SIDE
     assert im.width * im.height <= env.bot_tools.VIEW_MAX_PIXELS * 1.001
     return im
@@ -171,22 +157,15 @@ def test_decoding_does_not_run_on_the_event_loop(env, monkeypatch):
     assert threads and threads[0] != threading.get_ident()
 
 
-def test_a_line_over_one_megabyte_does_not_end_the_answer(env, client, monkeypatch, tmp_path):
-    """Through the real SDK: a line the size of the one of 2026-10-06 is read."""
-    from claude_agent_sdk._internal.transport import subprocess_cli
+def test_an_animated_gif_is_shown_as_its_first_frame(env):
+    """The API takes only GIFs that do not move."""
+    buf = io.BytesIO()
+    frames = [Image.new('RGB', (64, 48), color) for color in ('red', 'blue')]
+    frames[0].save(buf, 'GIF', save_all=True, append_images=frames[1:])
+    _, mime, im, _ = shown(view(env, 'moving.gif', buf.getvalue()))
+    assert mime == 'image/jpeg' and im.getpixel((5, 5))[0] > 200
 
-    state = tmp_path / 'fake-cli'
-    state.mkdir()
-    wrapper = tmp_path / 'claude'
-    wrapper.write_text(f'#!/bin/sh\nexec {sys.executable} {Path(__file__).with_name("fake_claude.py")} "$@"\n')
-    wrapper.chmod(0o755)
-    monkeypatch.setenv('FAKE_CLAUDE_DIR', str(state))
-    monkeypatch.setenv('FAKE_CLAUDE_IMAGE_BASE64', str(LINE_IMAGE_BASE64))
-    monkeypatch.setenv('CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK', '1')
-    monkeypatch.setattr(subprocess_cli.SubprocessCLITransport, '_find_cli', lambda self: str(wrapper))
-    monkeypatch.delattr(env.server.panthera, '_claude_agent_query')   # the real one
-
-    client.post('/message', json=message(ALICE, 10, 'what is in this photo?'))
-
-    assert (state / 'answered').exists()
-    assert [e['text'] for e in env.events] == ['hello from the fake CLI']
+    still = io.BytesIO()
+    frames[0].save(still, 'GIF')
+    data, mime, _, _ = shown(view(env, 'still.gif', still.getvalue()))
+    assert mime == 'image/gif' and data == still.getvalue()

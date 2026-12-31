@@ -2,7 +2,7 @@
 Legacy tool instructions for Bash-based tools.
 
 These were used when the bot invoked tools via `python3 /server/tools_cli.py <tool> '<json>'`.
-Kept for reference. The bot now uses Perplexity MCP tools directly via the Claude Agent SDK.
+Kept for reference. The tools are now functions the model calls (bot_tools.py).
 """
 
 LEGACY_TOOL_INSTRUCTIONS = """

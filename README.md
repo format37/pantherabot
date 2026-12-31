@@ -3,16 +3,15 @@ Conversational telegram bot docker server
 ![Structure](assets/structure_v1.png)  
 * [Telebot server](https://github.com/format37/telegram_bot)  
 * [Panthera bot](https://github.com/format37/pantherabot)  
-* [LLM service](https://github.com/format37/openai_proxy)
+* [OpenAI API](https://developers.openai.com/api/docs) (GPT-6.3 Astra by default)
 # head and hands
-Two containers. `panthera_gptaidbot` (the head) runs FastAPI and the Claude CLI
-and holds every secret — the Telegram token, the API keys, `data/`, and the
-Claude credentials. It gives the model **no built-in tools at all**: no Bash, no
-Read, no Write. Everything the model can do is an in-process MCP tool defined in
-`server/bot_tools.py`.
+Two containers. `panthera_gptaidbot` (the head) runs FastAPI, calls the
+model, and holds every secret — the Telegram token, the API keys and `data/`. It
+gives the model **no built-in tools at all**: no shell, no file access. Everything
+the model can do is a function defined in `server/bot_tools.py` and run here.
 
 `panthera_sandbox` (the hands) runs whatever code the model writes, and holds
-nothing: no secrets, no `data/`, no Claude config, and `network_mode: none` — it
+nothing: no secrets, no `data/`, and `network_mode: none` — it
 has no network stack, so there is nowhere to send anything and nothing on the
 host it can dial. The head reaches it over a Unix socket in `./run`, which is why
 it needs no network. Per-chat scratch space lives in `./work/{chat_id}`; the head
@@ -88,7 +87,7 @@ a listed user has it in a private chat and in any group.
 
 # tests
 `tests/` runs the real app with a fake Telegram bot and a fake model: no Docker,
-no Telegram, no Claude.
+no Telegram, no OpenAI.
 ```
 python3 -m venv .venv && .venv/bin/pip install -r server/requirements.txt pytest
 .venv/bin/python -m pytest tests -q
@@ -117,38 +116,24 @@ unreadable anyway, `getfacl` one of them: a restrictive umask in telegram-bot-ap
 can zero the ACL mask, and the fallback is to restore `cap_add: DAC_READ_SEARCH`
 plus the `setcap` lines in `server/Dockerfile`.
 
-# the bot's Claude login
-The bot has its own Claude config directory, `~/.claude-bot`, and never the host
-user's `~/.claude`: anything under the mounted config dir is readable from any
-chat through the Bash tool, and a `settings.json` there defines hooks. Create it
-as the host user (not root) *before* the first `./compose.sh`, otherwise Docker
-creates the mount point root-owned and the CLI cannot write to it:
-```
-mkdir -p ~/.claude-bot
-CLAUDE_CONFIG_DIR=~/.claude-bot claude auth login    # prints a URL, paste the code back
-CLAUDE_CONFIG_DIR=~/.claude-bot claude auth status
-```
-`docker-compose.yml` mounts it at `/home/appuser/.claude-bot` and sets
-`CLAUDE_CONFIG_DIR` to match; credentials, `.claude.json` and session transcripts
-all stay inside it.
+# the model
+Janet runs on OpenAI's Responses API (`server/llm.py`). Put a key from
+[platform.openai.com](https://platform.openai.com/api-keys) in `.env` as
+`OPENAI_API_KEY`; compose refuses to start without it.
 
-That login session does not last: its refresh token expires after about a week
-and the CLI then wipes `.credentials.json`, so every request answers "Failed to
-authenticate: OAuth session expired and could not be refreshed". For a bot that
-runs unattended, use a long-lived token instead. On any machine where `claude`
-is logged in, run
-```
-claude setup-token        # opens the browser, prints sk-ant-oat01-...
-```
-and put the value in `.env` as `CLAUDE_CODE_OAUTH_TOKEN`. It is valid for about
-a year and takes precedence over whatever is in `~/.claude-bot`; the config dir
-is still needed for `.claude.json` and session transcripts.
+The API is billed per token. Prices per 1M tokens (2026-12-31):
 
-Those transcripts hold every chat the bot has served, so prune them from the
-host:
-```
-find ~/.claude-bot/projects -type f -mtime +7 -delete
-```
-`cleanupPeriodDays` in `~/.claude-bot/settings.json` will not do it: the bot's
-queries run with `--setting-sources=`, so no settings file is loaded at all —
-which is the point. A hook written into that file by a chat user must never run.
+| Model | Input | Cached input | Cache write | Output |
+|:--|--:|--:|--:|--:|
+| `gpt-6.3-astra` (default) | $8 | $0.40 | $10 | $40 |
+| `gpt-6.2-sol` | $2 | $0.10 | $2.50 | $10 |
+| `gpt-6-luna` | $0.10 | $0.01 | $0.125 | $0.50 |
+
+The default is `primary_model` in `config.json`; a chat switches by asking Janet.
+Each answer sends the chat's history, up to `token_limit` tokens of it, and that is
+most of the bill. Lowering `token_limit` makes answers cheaper, but the records over
+it are **deleted** the next time each chat is answered. Every answer logs what it
+used: `./logs.sh | grep Usage:`. Set a monthly budget for the project at OpenAI.
+
+A ChatGPT subscription cannot be used instead: its terms forbid answering other
+people's requests with one person's plan.

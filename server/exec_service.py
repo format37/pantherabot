@@ -1,8 +1,7 @@
 """Command execution service — the bot's "hands".
 
 Runs in its own container (`panthera_sandbox`) with `network_mode: none`, no
-secrets, no `data/`, no Claude config: nothing worth stealing and nowhere to
-send it. The head talks to it over a Unix socket on a shared bind mount, which
+secrets, no `data/`: nothing worth stealing and nowhere to send it. The head talks to it over a Unix socket on a shared bind mount, which
 is why the container needs no network stack at all.
 
 Everything the model asks to run lands here, in `/work/{chat_id}`.

@@ -1,11 +1,11 @@
-"""The head's in-process MCP tools — the bot's "head", holding every secret.
+"""The head's in-process tools — the bot's "head", holding every secret.
 
 Layer 2 of the hardening plan: the model gets no Bash and no Read. Anything that
 needs a secret (Telegram token, Gemini key, Wolfram id, the chat's data) runs
-here, inside the FastAPI process, as an MCP tool. Anything that runs code the
-model wrote goes to the sandbox container through `run_command`.
+here, inside the FastAPI process, as a function the model calls (llm.py). Anything
+that runs code the model wrote goes to the sandbox container through `run_command`.
 
-The server is rebuilt per request by :func:`create_bot_server`, with chat_id and
+The tools are rebuilt per request by :func:`build_tools`, with chat_id and
 message_id captured in closures. The model therefore has no way to name another
 chat: there is no chat_id parameter on any tool.
 
@@ -20,10 +20,10 @@ import io
 import logging
 import mimetypes
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import httpx
-from claude_agent_sdk import create_sdk_mcp_server, tool
 
 import kindle
 import memory
@@ -49,18 +49,11 @@ TELEGRAM_FILES_ROOT = (
 # a 12 MB PNG (2026-12-10); a reply to it brings it back to be viewed.
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_IMAGE_PIXELS = 25_000_000
-# What reaches the model of an image. The CLI scales a tool result's image to
-# 2000 px a side and re-encodes it (measured, CLI of SDK 0.2.159); the model
-# reads about 3.75 megapixels (the Claude 5 family: 2576 px on the long edge).
-# An image within both passes the CLI as it is, so it is encoded only once.
+# What reaches the model of an image. GPT-6 takes an image as it is and bills it
+# by its pixels, so this bounds what a photo costs; every request of an answer
+# sends it again, so its bytes are bounded as well.
 VIEW_MAX_SIDE = 2000
 VIEW_MAX_PIXELS = 3_750_000
-# The CLI passes a tool result on as one line of JSON that holds the image
-# twice, as base64, and the SDK ends the answer when a line is over its buffer,
-# 1 MB by default. A 930 KB photo, 500 KB after the CLI's own scaling, made a
-# line of 1.33 MB (2026-10-06). 360 KB of image is 0.98 MB of line, so
-# view_image fits the default by itself; panthera.SDK_MAX_BUFFER_BYTES raises
-# the buffer as well.
 VIEW_MAX_BYTES = 360 * 1024
 # The formats the API takes, and the only decoders opened on a user's file.
 VIEW_FORMATS = {
@@ -71,24 +64,26 @@ MAX_SEND_BYTES = 45 * 1024 * 1024
 # answer is sent, and the production host has no swap.
 MAX_OUTBOX_BYTES = 64 * 1024 * 1024
 
-TOOL_NAMES = [
-    'run_command',
-    'view_image',
-    'send_file',
-    'generate_image',
-    'wolfram_alpha',
-    'web_search',
-    'deep_research',
-    'render_math',
-    'remember',
-    'forget',
-    'replace_memory',
-    'update_system_prompt',
-    'reset_system_prompt',
-    'set_effort',
-    'set_model',
-    'send_to_kindle',     # served only to the senders of kindle.allowed()
-]
+
+@dataclass
+class Tool:
+    """A function the model can call (llm.py)."""
+    name: str
+    description: str
+    schema: dict                    # JSON Schema of the arguments
+    handler: Callable               # async: args -> {'content': [...], 'is_error'?}
+
+
+def tool(name, description, schema):
+    """Decorator: the async function under it becomes a Tool.
+
+    `schema` is a JSON Schema, or {argument: type} when all are required strings.
+    """
+    if 'type' not in schema:
+        schema = {'type': 'object',
+                  'properties': {arg: {'type': 'string'} for arg in schema},
+                  'required': list(schema)}
+    return lambda handler: Tool(name, description, schema, handler)
 
 
 @dataclass
@@ -168,7 +163,9 @@ def image_for_model(path):
             # after the first, as phones write them; it reads as a JPEG.
             mime = VIEW_FORMATS['JPEG' if im.format == 'MPO' else im.format]
             width, height = im.size
-            if _view_scale(width, height) == 1 and len(raw) <= VIEW_MAX_BYTES:
+            # An animated GIF is refused by the API: its first frame goes instead.
+            if (_view_scale(width, height) == 1 and len(raw) <= VIEW_MAX_BYTES
+                    and not getattr(im, 'is_animated', False)):
                 return raw, mime, None
             if mime == 'image/jpeg':
                 # Decode a big JPEG at 1/2, 1/4 or 1/8: less memory, same result.
@@ -696,11 +693,3 @@ def build_tools(chat_id, message_id, outbox, kindle_enabled=False):
     if kindle_enabled:
         tools.append(send_to_kindle)
     return {t.name: t for t in tools}
-
-
-def create_bot_server(chat_id, message_id, outbox, kindle_enabled=False):
-    """Build the per-request MCP server; files the tools produce go to `outbox`."""
-    return create_sdk_mcp_server(
-        name='bot', version='1.0.0',
-        tools=list(build_tools(chat_id, message_id, outbox, kindle_enabled).values()),
-    )

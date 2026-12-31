@@ -43,9 +43,8 @@ BUILD_SECONDS = 600
 # The pages the model looks at: the cover and what follows. Four did not reach
 # the one diagram of a 13-page book, which was wrong (2026-12-14).
 PREVIEW_PAGES = '1-10'
-# The CLI passes a tool result on as one line that holds each image twice
-# (panthera.SDK_MAX_BUFFER_BYTES): this much is a line of about 4 MB. A page is
-# a grayscale JPEG of 25..100 KB.
+# The pages go to the model again with every later request of the answer. A page
+# is a grayscale JPEG of 25..100 KB.
 MAX_PAGES_BASE64 = 2_000_000
 # Room for pictures: a photo from the chat goes into a book as a data: URI.
 MAX_HTML_CHARS = 8_000_000
